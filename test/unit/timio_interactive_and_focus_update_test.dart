@@ -407,7 +407,7 @@ void main() {
       expect(find.byKey(const Key('empty_open_focusy_right')), findsOneWidget);
     });
 
-    testWidgets('DashboardFocusStage opens and closes smoothly via top and bottom pull handles',
+    testWidgets('DashboardFocusStage opens via switcher button beside Notes & Ulwazi Focus and has slide handles disabled',
         (tester) async {
       await tester.runAsync(() async {
         MorningPressService.instance.resetCacheForTesting();
@@ -442,24 +442,29 @@ void main() {
         await tester.pump(const Duration(milliseconds: 50));
       }
 
-      // Tap subtle top pull handle to glide open Focus Room
-      expect(find.byKey(const Key('dashboard_top_focus_pull_handle')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('dashboard_top_focus_pull_handle')));
+      // Old top pull-down handle is disabled/removed; new Focus Room pill sits beside Notes & Ulwazi Focus
+      expect(find.byKey(const Key('dashboard_top_focus_pull_handle')), findsNothing);
+      final focusRoomBtn = find.byKey(const Key('dashboard_switch_focus_room'));
+      expect(focusRoomBtn, findsOneWidget);
+      await tester.ensureVisible(focusRoomBtn);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(focusRoomBtn);
       await tester.pump();
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
       await tester.pump(const Duration(milliseconds: 400));
 
       expect(AppNavigation.focusRoomOpen.value, isTrue);
-      expect(find.text('Focus Room'), findsOneWidget);
-      expect(find.byKey(const Key('focus_room_bottom_raise_handle')), findsOneWidget);
+      expect(find.text('Active Study Rooms'), findsOneWidget);
+      expect(find.byKey(const Key('focus_room_bottom_raise_handle')), findsNothing);
+      expect(find.byKey(const Key('focus_room_return_dashboard_btn')), findsOneWidget);
 
-      // Tap floating bottom grip to glide smoothly back to Dashboard
-      await tester.tap(find.byKey(const Key('focus_room_bottom_raise_handle')));
+      // Tap header Dashboard button to return cleanly to Dashboard
+      await tester.tap(find.byKey(const Key('focus_room_return_dashboard_btn')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
 
       expect(AppNavigation.focusRoomOpen.value, isFalse);
-      expect(find.text('Focus Room'), findsNothing);
+      expect(find.text('Active Study Rooms'), findsNothing);
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
       await tester.pump(const Duration(milliseconds: 250));
     });

@@ -1,12 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/database/database_helper.dart';
 import '../../../core/models/course_model.dart';
 import '../../../core/models/document_model.dart';
+import '../../../core/models/lecture_log_model.dart';
 import '../../../core/models/note_model.dart';
 import '../../../core/p2p/device_identity.dart';
 import '../../../core/p2p/sync_engine.dart';
+import '../../../core/storage/vault_service.dart';
 import '../../../core/theme/theme.dart';
 import '../focusy/focusy_screen.dart';
 import 'focus_room_models.dart';
@@ -16,19 +19,24 @@ import 'widgets/focus_note_pane.dart';
 import 'widgets/focus_side_panels.dart';
 import 'widgets/focus_timio_strip.dart';
 
-/// Dedicated distraction-free Course Study Studio inside Zwanane Focus Room.
-/// - Desktop-first layout: 3 expandable panels (Left Notak Notes, Right Ulwazi Docs,
-///   Bottom Okum `#coursecode` Tasks) around a resizable 1-pane or 2-pane (`LeftV` / `RightV`) main view.
-/// - Mobile inclusion (`width < 850px`): full-width reading/editing canvas with `[LeftV | RightV]`
-///   switcher and bottom thumb dock opening clean modal sheets for Notes, Docs, and Tasks.
+/// Distinguishes Priority Focus Room studios from All-Courses general workspaces
+/// without duplicating the 3-panel + LeftV/RightV engine or polluting Focus Room stats.
+enum CourseWorkspaceMode { focusRoom, generalCourse }
+
+/// Dedicated distraction-free Course Study Studio inside Zwanane Focus Room
+/// and All-Courses Hub.
 class CourseFocusWorkspaceScreen extends StatefulWidget {
   final CourseModel initialCourse;
   final List<CourseModel> activeCourses;
+  final DocumentModel? initialDocument;
+  final CourseWorkspaceMode mode;
 
   const CourseFocusWorkspaceScreen({
     super.key,
     required this.initialCourse,
     this.activeCourses = const [],
+    this.initialDocument,
+    this.mode = CourseWorkspaceMode.focusRoom,
   });
 
   @override
@@ -41,6 +49,7 @@ class _CourseFocusWorkspaceScreenState
   late CourseModel _course;
   late List<CourseModel> _activeCourses;
   FocusCourseBundle? _bundle;
+  List<LectureLog> _lectures = [];
   bool _isLoading = true;
 
   FocusWorkspacePrefs _prefs = const FocusWorkspacePrefs();
@@ -74,16 +83,57 @@ class _CourseFocusWorkspaceScreenState
   Future<void> _initStudio() async {
     final prefs = await FocusRoomService.loadPrefs();
     final bundle = await FocusRoomService.loadBundleForCourse(_course);
+    final lectures = await _loadCourseLectures(_course.code);
     if (!mounted) return;
+    FocusPaneItem? startLeft = _leftItem;
+    FocusPaneItem? startRight = _rightItem;
+    FocusPaneSlot startFocus = _focusedSlot;
+    FocusPaneSlot startMobile = _mobileVisibleSlot;
+
+    final initDoc = widget.initialDocument;
+    if (initDoc != null) {
+      final matchedDoc =
+          bundle.documents.where((d) => d.id == initDoc.id).firstOrNull ??
+              initDoc;
+      final docItem = FocusPaneItem.document(matchedDoc);
+      if (prefs.splitMode) {
+        startRight = docItem;
+        startFocus = FocusPaneSlot.right;
+        startMobile = FocusPaneSlot.right;
+        // Pair latest course note alongside the book when available
+        if (bundle.notes.isNotEmpty) {
+          startLeft = FocusPaneItem.note(bundle.notes.first);
+        }
+      } else {
+        startLeft = docItem;
+        startFocus = FocusPaneSlot.left;
+        startMobile = FocusPaneSlot.left;
+      }
+    }
+
     setState(() {
       _prefs = prefs;
       _bundle = bundle;
+      _lectures = lectures;
+      _leftItem = startLeft;
+      _rightItem = startRight;
+      _focusedSlot = startFocus;
+      _mobileVisibleSlot = startMobile;
       _isLoading = false;
     });
     _recordStudioOpen(_course.code);
   }
 
+  Future<List<LectureLog>> _loadCourseLectures(String courseCode) async {
+    final all = await DatabaseHelper.instance.getAllLectureLogs();
+    final norm = VaultService.normalizeCode(courseCode);
+    return all
+        .where((l) => VaultService.normalizeCode(l.courseCode) == norm)
+        .toList();
+  }
+
   Future<void> _recordStudioOpen(String courseCode) async {
+    if (widget.mode != CourseWorkspaceMode.focusRoom) return;
     final recorded = await DatabaseHelper.instance.recordFocusRoomOpen(
       courseCode: courseCode,
     );
@@ -99,6 +149,7 @@ class _CourseFocusWorkspaceScreenState
   Future<void> _reloadBundle({bool silent = false}) async {
     if (!silent && mounted) setState(() => _isLoading = true);
     final bundle = await FocusRoomService.loadBundleForCourse(_course);
+    final lectures = await _loadCourseLectures(_course.code);
     if (!mounted) return;
 
     // Refresh any open pane references with fresh DB records
@@ -107,6 +158,7 @@ class _CourseFocusWorkspaceScreenState
 
     setState(() {
       _bundle = bundle;
+      _lectures = lectures;
       _leftItem = refreshedLeft;
       _rightItem = refreshedRight;
       _isLoading = false;
@@ -141,9 +193,11 @@ class _CourseFocusWorkspaceScreenState
       _isLoading = true;
     });
     final bundle = await FocusRoomService.loadBundleForCourse(next);
+    final lectures = await _loadCourseLectures(next.code);
     if (!mounted) return;
     setState(() {
       _bundle = bundle;
+      _lectures = lectures;
       _isLoading = false;
     });
     _recordStudioOpen(next.code);
@@ -481,6 +535,15 @@ class _CourseFocusWorkspaceScreenState
                         ),
                       ),
                       const SizedBox(width: 6),
+                      _panelToggleChip(
+                        label: 'Lectures',
+                        count: _lectures.length,
+                        icon: Icons.history_edu_rounded,
+                        active: _lectures.isNotEmpty,
+                        color: AppColors.amber,
+                        onTap: _showCourseLecturesSheet,
+                      ),
+                      const SizedBox(width: 6),
                       _buildFocusyTopToggle(),
                       const SizedBox(width: 10),
                       const FocusTimioAmbientPill(),
@@ -693,6 +756,21 @@ class _CourseFocusWorkspaceScreenState
                     fontWeight: FontWeight.w600,
                     color: AppColors.textPrimary,
                   ),
+                ),
+              ),
+            ],
+            if (widget.mode == CourseWorkspaceMode.generalCourse) ...[
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Text(
+                  'COURSE',
+                  style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w800, color: AppColors.textMuted),
                 ),
               ),
             ],
@@ -1141,6 +1219,11 @@ class _CourseFocusWorkspaceScreenState
                         embeddedInPane: true,
                         slotLabel: slotLabel,
                         courseAccent: accent,
+                        siblingArtifactTitle: _siblingItemFor(slot)?.title,
+                        siblingArtifactContent: _siblingItemFor(slot)?.note?.content,
+                        siblingArtifactType: _siblingItemFor(slot)?.kind == FocusPaneKind.note
+                            ? 'note'
+                            : (_siblingItemFor(slot)?.kind == FocusPaneKind.document ? 'document' : null),
                         onClosePane: () => setState(() {
                           if (slot == FocusPaneSlot.left) {
                             _leftItem = null;
@@ -1151,6 +1234,12 @@ class _CourseFocusWorkspaceScreenState
                       )),
       ),
     );
+  }
+
+  FocusPaneItem? _siblingItemFor(FocusPaneSlot slot) {
+    final other = slot == FocusPaneSlot.left ? _rightItem : _leftItem;
+    if (other == null || other.kind == FocusPaneKind.focusy) return null;
+    return other;
   }
 
   Widget _buildCalmEmptyPane({
@@ -1588,5 +1677,191 @@ class _CourseFocusWorkspaceScreenState
         ),
       ),
     );
+  }
+
+  void _showCourseLecturesSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.65,
+          maxChildSize: 0.9,
+          minChildSize: 0.4,
+          builder: (_, sc) => Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 12, 10),
+                child: Row(
+                  children: [
+                    const Icon(Icons.history_edu_rounded, size: 18, color: AppColors.amber),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Lecture Logs (LTrack) · ${_course.code}',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.amber,
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      ),
+                      onPressed: () async {
+                        await _showQuickAddLectureDialog();
+                        if (ctx.mounted) setSheetState(() {});
+                      },
+                      icon: const Icon(Icons.add_rounded, size: 15),
+                      label: const Text('Log Lecture', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800)),
+                    ),
+                  ],
+                ),
+              ),
+              Divider(height: 1, color: AppColors.borderSubtle),
+              Expanded(
+                child: _lectures.isEmpty
+                    ? Center(
+                        child: Text(
+                          'No lecture logs recorded for ${_course.code} yet.',
+                          style: TextStyle(fontSize: 12.5, color: AppColors.textMuted),
+                        ),
+                      )
+                    : ListView.separated(
+                        controller: sc,
+                        padding: const EdgeInsets.all(14),
+                        itemCount: _lectures.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 8),
+                        itemBuilder: (_, idx) {
+                          final lec = _lectures[idx];
+                          return Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: AppColors.surfaceElevated,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: AppColors.border),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        lec.topic.isNotEmpty ? lec.topic : 'Lecture Session',
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                          color: AppColors.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      DateFormat('d MMM yyyy').format(lec.lectureDate),
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.amber,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (lec.lecturerName.isNotEmpty || lec.venue.isNotEmpty) ...[
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    [
+                                      if (lec.lecturerName.isNotEmpty) lec.lecturerName,
+                                      if (lec.venue.isNotEmpty) lec.venue,
+                                    ].join(' · '),
+                                    style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+                                  ),
+                                ],
+                                if (lec.description.isNotEmpty) ...[
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    lec.description,
+                                    style: TextStyle(fontSize: 12, color: AppColors.textSecondary, height: 1.4),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showQuickAddLectureDialog() async {
+    final topicCtrl = TextEditingController();
+    final venueCtrl = TextEditingController();
+    final descCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.surface,
+        title: Text('Log ${_course.code} Lecture', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: topicCtrl,
+              decoration: const InputDecoration(labelText: 'Lecture Topic *'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: venueCtrl,
+              decoration: const InputDecoration(labelText: 'Venue / Lab (Optional)'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: descCtrl,
+              maxLines: 3,
+              decoration: const InputDecoration(labelText: 'Key Points / Homework'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: () async {
+              if (topicCtrl.text.trim().isEmpty) return;
+              final now = DateTime.now();
+              final log = LectureLog(
+                id: const Uuid().v4(),
+                courseCode: _course.code,
+                topic: topicCtrl.text.trim(),
+                venue: venueCtrl.text.trim(),
+                description: descCtrl.text.trim(),
+                lectureDate: now,
+                createdAt: now,
+                updatedAt: now,
+              );
+              await DatabaseHelper.instance.insertLectureLog(log, DeviceIdentity.instance.deviceId);
+              SyncEngine.instance.triggerQuickSync();
+              await _reloadBundle(silent: true);
+              if (ctx.mounted) Navigator.pop(ctx);
+            },
+            child: const Text('Save Lecture'),
+          ),
+        ],
+      ),
+    );
+    topicCtrl.dispose();
+    venueCtrl.dispose();
+    descCtrl.dispose();
   }
 }

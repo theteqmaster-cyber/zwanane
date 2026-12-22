@@ -6,7 +6,7 @@ import '../theme/theme.dart';
 class TimioBlock {
   final String id;
   final String title;
-  final String category; // 'study', 'coding', 'class', 'focus', 'errand', 'rest', 'madness'
+  final String category; // 'study', 'assignment', 'test', 'research', 'coding', 'class', 'errand', 'rest', 'madness' (legacy: 'focus')
   final String notes;
   final DateTime startTime;
   final DateTime endTime;
@@ -29,17 +29,26 @@ class TimioBlock {
   static const List<({String id, String label, IconData icon, Color color})>
       categories = [
     (id: 'study', label: 'Study', icon: Icons.menu_book_rounded, color: AppColors.okumPurple),
+    (id: 'assignment', label: 'Assignment', icon: Icons.assignment_turned_in_rounded, color: AppColors.amber),
+    (id: 'test', label: 'Test', icon: Icons.quiz_rounded, color: Color(0xFFF97316)),
+    (id: 'research', label: 'Research', icon: Icons.science_rounded, color: Color(0xFF14B8A6)),
     (id: 'coding', label: 'Build / Code', icon: Icons.code_rounded, color: AppColors.cyan),
     (id: 'class', label: 'Lecture', icon: Icons.school_rounded, color: AppColors.indigo),
-    (id: 'focus', label: 'Deep Focus', icon: Icons.bolt_rounded, color: AppColors.amber),
     (id: 'errand', label: 'Errand / Task', icon: Icons.directions_run_rounded, color: AppColors.mint),
     (id: 'rest', label: 'Rest / Reset', icon: Icons.self_improvement_rounded, color: AppColors.pink),
+  ];
+
+  /// Special & legacy categories retained for backward-compatible rendering of
+  /// existing SQLite blocks (`focus`) and Moment of Madness bypass blocks (`madness`).
+  static const List<({String id, String label, IconData icon, Color color})>
+      _specialCategories = [
     (
       id: momentOfMadnessCategoryId,
       label: 'Moment of Madness',
       icon: Icons.local_fire_department_rounded,
       color: AppColors.rose,
     ),
+    (id: 'focus', label: 'Deep Focus', icon: Icons.bolt_rounded, color: AppColors.amber),
   ];
 
   const TimioBlock({
@@ -96,10 +105,13 @@ class TimioBlock {
   static ({String id, String label, IconData icon, Color color}) categoryMeta(
     String categoryId,
   ) {
-    return categories.firstWhere(
-      (c) => c.id == categoryId,
-      orElse: () => categories.first,
-    );
+    for (final c in categories) {
+      if (c.id == categoryId) return c;
+    }
+    for (final c in _specialCategories) {
+      if (c.id == categoryId) return c;
+    }
+    return categories.first;
   }
 
   Map<String, dynamic> toMap() {

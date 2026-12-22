@@ -9,8 +9,9 @@ class AppConstants {
   static const String defaultClusterId = 'mpas_zwanane_cluster_22';
   
   // App Version & Decentralized Update Check
+  // v1.1.4+18 is the FINAL release in the 1.1.4 series — next up is the 1.1.5 series.
   static const String appVersion = '1.1.4';
-  static const int appBuildNumber = 16;
+  static const int appBuildNumber = 18;
   static const bool isTestingBuild =
       bool.fromEnvironment('ZWANANE_TESTING', defaultValue: false);
   static const String displayVersion = isTestingBuild

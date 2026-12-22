@@ -346,6 +346,39 @@ class BackgroundService {
     }
   }
 
+  /// Fires a calm Uplite study nudge notification on Android (reusing heads-up channel)
+  /// or Linux (`notify-send`).
+  Future<void> showUpliteAlert({
+    required String title,
+    required String body,
+    int notificationId = 42890,
+  }) async {
+    if (Platform.isAndroid) {
+      try {
+        await _channel.invokeMethod<bool>('showTimioAlert', {
+          'title': title,
+          'body': body,
+          'id': notificationId,
+        });
+      } catch (e) {
+        debugPrint('Error firing Android Uplite alert: $e');
+      }
+      return;
+    }
+    if (Platform.isLinux) {
+      try {
+        await Process.start('notify-send', [
+          '-a',
+          'Uplite • Zwanane',
+          '-u',
+          'normal',
+          title,
+          body,
+        ]);
+      } catch (_) {}
+    }
+  }
+
   /// Cleanly terminates the application on all platforms
   Future<void> exitApp() async {
     if (Platform.isAndroid) {

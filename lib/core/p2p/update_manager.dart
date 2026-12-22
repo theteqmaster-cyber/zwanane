@@ -244,7 +244,25 @@ class UpdateManager {
       }
 
       // Default smart changelog if not explicitly present in JSON
-      if (version == '1.1.4' && (buildNumber >= 16 || fileName.contains('+16'))) {
+      if (version == '1.1.4' && (buildNumber >= 18 || fileName.contains('+18'))) {
+        updateName ??= 'Zwanane v1.1.4 Finale — Qprint Studio, Uplite, Focusy 5Q Quiz, All Courses, mReceipt Workbench & HD Splash';
+        if (changelog.isEmpty) {
+          changelog = [
+            'Qprint Studio Clean-Canvas UI & iLearn Bridge: 2-column Print Desk cockpit, Master-Detail Clients CRM, 1-tap \$5 ink/paper restock Cashbox, Bento Analytics, studio craft modals, and live iLearn Bridge export',
+            'Uplite Ambient Study Pulse & App Review: Replaced Federal Reserve with proactive study-nudge inbox (with lossless Debts/Debtors migration into Notak), plus dual-track Liked/Bug app feedback',
+            'Focusy AI + 5Q Quiz, All-Courses Hub, mReceipt Workbench, HD Splash & Clean Focus Room Switcher: Multi-model streaming + 0-token offline brain, All-Courses workspace with LTrack drawer, zero-rebuild mReceipt sanitization, HD kinetic splash, and dedicated Focus Room pill beside Notes & Ulwazi Focus',
+          ];
+        }
+      } else if (version == '1.1.4' && (buildNumber >= 17 || fileName.contains('+17'))) {
+        updateName ??= 'Timio Netflix Marquee, 25m Quick Read & Dashboard Ulwazi Focus Update';
+        if (changelog.isEmpty) {
+          changelog = [
+            'Netflix-Style Timio Lock Marquee & 25m Quick Read: Smooth 2s slideshow across Guard, 3 unpredictable active-course Ulwazi book cards (1-tap 25m unlock straight into Focus Room), and procedurally themed Active Course cards',
+            'Active Courses & Upgraded Timio Categories: Replaced quick templates with General + Active Focus Room courses for 2-tap course tagging, added Assignment, Test & Research pills, and removed Deep Focus',
+            'Landing Dashboard Ulwazi Focus Bookshelf: Compact Library-style active-course book grid beside Notes with smooth transitions and a smart 5-minute auto-switch from Notes to Ulwazi Focus',
+          ];
+        }
+      } else if (version == '1.1.4' && (buildNumber >= 16 || fileName.contains('+16'))) {
         updateName ??= 'Smart AI Markdown, Scrollable Tables & Clean Notak/Okum Update';
         if (changelog.isEmpty) {
           changelog = [

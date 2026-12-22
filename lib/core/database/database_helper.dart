@@ -1,11 +1,15 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/app_review_model.dart';
 import '../models/debt_model.dart';
 import '../models/debtor_model.dart';
 import '../models/document_model.dart';
+import '../models/focusy_quiz_model.dart';
+import '../models/uplite_models.dart';
 import '../models/grocery_model.dart';
 import '../models/inflow_model.dart';
 import '../models/investment_model.dart';
@@ -94,6 +98,7 @@ class DatabaseHelper {
         await _createNewV4Tables(db);
         await _createFocusyAiTables(db);
         await _createLinkerBotTables(db);
+        await _createFinaleV114Tables(db);
         await db.execute(
           'CREATE INDEX IF NOT EXISTS idx_sync_entity ON sync_events(entity_type, entity_id)',
         );
@@ -631,9 +636,17 @@ class DatabaseHelper {
         updated_at INTEGER NOT NULL,
         is_debt_allowed INTEGER DEFAULT 0,
         lost_reason TEXT,
-        is_deleted INTEGER DEFAULT 0
+        is_deleted INTEGER DEFAULT 0,
+        doc_source TEXT DEFAULT 'phone',
+        original_returned INTEGER DEFAULT 1
       )
     ''');
+    try {
+      await db.execute("ALTER TABLE print_jobs ADD COLUMN doc_source TEXT DEFAULT 'phone'");
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE print_jobs ADD COLUMN original_returned INTEGER DEFAULT 1');
+    } catch (_) {}
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS print_resources (
@@ -2176,6 +2189,36 @@ class DatabaseHelper {
       case 'timio_analytics_blueprint':
         return await TimioAnalyticsService.instance
             .applyRemoteBlueprintPayload(event.payload);
+
+      case 'app_review':
+        final maps = await db.query('app_reviews', where: 'id = ?', whereArgs: [event.entityId]);
+        final remote = AppReviewModel.fromMap(event.payload);
+        if (maps.isEmpty) {
+          await db.insert('app_reviews', remote.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+          return true;
+        } else {
+          final local = AppReviewModel.fromMap(maps.first);
+          if (remote.updatedAt.millisecondsSinceEpoch >= local.updatedAt.millisecondsSinceEpoch) {
+            await db.insert('app_reviews', remote.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+            return true;
+          }
+        }
+        break;
+
+      case 'focusy_quiz':
+        final maps = await db.query('focusy_quizzes', where: 'id = ?', whereArgs: [event.entityId]);
+        final remote = FocusyQuizSet.fromMap(event.payload);
+        if (maps.isEmpty) {
+          await db.insert('focusy_quizzes', remote.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+          return true;
+        } else {
+          final local = FocusyQuizSet.fromMap(maps.first);
+          if (remote.updatedAt.millisecondsSinceEpoch >= local.updatedAt.millisecondsSinceEpoch) {
+            await db.insert('focusy_quizzes', remote.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+            return true;
+          }
+        }
+        break;
     }
 
     return false;
@@ -3841,9 +3884,21 @@ class DatabaseHelper {
         updated_at INTEGER NOT NULL,
         message_count INTEGER DEFAULT 0,
         last_snippet TEXT,
-        is_deleted INTEGER DEFAULT 0
+        is_deleted INTEGER DEFAULT 0,
+        course_code TEXT DEFAULT '',
+        is_pinned INTEGER DEFAULT 0,
+        rolling_summary TEXT DEFAULT ''
       )
     ''');
+    try {
+      await db.execute("ALTER TABLE focusy_sessions ADD COLUMN course_code TEXT DEFAULT ''");
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE focusy_sessions ADD COLUMN is_pinned INTEGER DEFAULT 0');
+    } catch (_) {}
+    try {
+      await db.execute("ALTER TABLE focusy_sessions ADD COLUMN rolling_summary TEXT DEFAULT ''");
+    } catch (_) {}
     await db.execute('CREATE INDEX IF NOT EXISTS idx_focusy_session_updated ON focusy_sessions(updated_at)');
 
     await db.execute('''
@@ -3864,7 +3919,7 @@ class DatabaseHelper {
     await db.execute('CREATE INDEX IF NOT EXISTS idx_focusy_session_id ON focusy_messages(session_id)');
   }
 
-  Future<void> createFocusyMessage(FocusyMessage msg) async {
+  Future<void> createFocusyMessage(FocusyMessage msg, {String? courseCode}) async {
     final db = await database;
     await db.insert(
       'focusy_messages',
@@ -3872,32 +3927,50 @@ class DatabaseHelper {
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
 
-    // Auto-update or create parent session
-    final snippet = msg.content.trim().replaceAll('\n', ' ');
+    // Auto-update or create parent session without locking onto "hi"/"hey" greetings
+    final snippet = msg.content.trim().replaceAll(RegExp(r'\s+'), ' ');
     final cleanSnippet = snippet.length > 80 ? '${snippet.substring(0, 80)}...' : snippet;
+    final cleanCourse = (courseCode ?? '').trim();
+
+    String buildTitle(String raw) {
+      final t = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+      if (FocusySession.isLowSignalGreeting(t)) {
+        return cleanCourse.isNotEmpty ? '$cleanCourse Study Chat' : 'New Study Chat';
+      }
+      return t.length > 44 ? '${t.substring(0, 44)}...' : t;
+    }
 
     final existingSession = await getFocusySessionById(msg.sessionId);
     if (existingSession == null) {
-      final title = msg.role == 'user'
-          ? (snippet.length > 36 ? '${snippet.substring(0, 36)}...' : snippet)
-          : 'New Conversation';
+      final title = msg.role == 'user' ? buildTitle(snippet) : 'New Study Chat';
       final newSession = FocusySession(
         id: msg.sessionId,
-        title: title.isEmpty ? 'New Conversation' : title,
+        title: title,
         createdAt: msg.timestamp,
         updatedAt: msg.timestamp,
         messageCount: 1,
         lastSnippet: cleanSnippet,
+        courseCode: cleanCourse,
       );
       await db.insert('focusy_sessions', newSession.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
     } else {
+      final shouldUpgradeTitle = msg.role == 'user' &&
+          !FocusySession.isLowSignalGreeting(snippet) &&
+          (existingSession.title == 'New Conversation' ||
+              existingSession.title == 'New Study Chat' ||
+              existingSession.title.endsWith(' Study Chat') ||
+              FocusySession.isLowSignalGreeting(existingSession.title));
+      final nextTitle = shouldUpgradeTitle ? buildTitle(snippet) : existingSession.title;
+      final nextCourse = existingSession.courseCode.isNotEmpty ? existingSession.courseCode : cleanCourse;
       await db.rawUpdate('''
         UPDATE focusy_sessions
-        SET updated_at = ?,
+        SET title = ?,
+            course_code = ?,
+            updated_at = ?,
             message_count = message_count + 1,
             last_snippet = ?
         WHERE id = ?
-      ''', [msg.timestamp.millisecondsSinceEpoch, cleanSnippet, msg.sessionId]);
+      ''', [nextTitle, nextCourse, msg.timestamp.millisecondsSinceEpoch, cleanSnippet, msg.sessionId]);
     }
   }
 
@@ -3906,9 +3979,26 @@ class DatabaseHelper {
     final maps = await db.query(
       'focusy_sessions',
       where: 'is_deleted = 0',
-      orderBy: 'updated_at DESC',
+      orderBy: 'is_pinned DESC, updated_at DESC',
     );
     return maps.map((m) => FocusySession.fromMap(m)).toList();
+  }
+
+  Future<void> updateFocusySessionMeta(
+    String sessionId, {
+    String? title,
+    String? courseCode,
+    bool? isPinned,
+    String? rollingSummary,
+  }) async {
+    final db = await database;
+    final values = <String, dynamic>{};
+    if (title != null) values['title'] = title;
+    if (courseCode != null) values['course_code'] = courseCode;
+    if (isPinned != null) values['is_pinned'] = isPinned ? 1 : 0;
+    if (rollingSummary != null) values['rolling_summary'] = rollingSummary;
+    if (values.isEmpty) return;
+    await db.update('focusy_sessions', values, where: 'id = ?', whereArgs: [sessionId]);
   }
 
   Future<FocusySession?> getFocusySessionById(String sessionId) async {
@@ -4243,5 +4333,473 @@ class DatabaseHelper {
       existing.copyWith(isDeleted: true, updatedAt: DateTime.now()),
       deviceId,
     );
+  }
+
+  // ==========================================
+  // --- v1.1.4 FINALE TABLES (REVIEWS, QUIZZES, UPLITE) ---
+  // ==========================================
+
+  static Future<void> _createFinaleV114Tables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS app_reviews (
+        id TEXT PRIMARY KEY,
+        feedback_type TEXT NOT NULL DEFAULT 'like',
+        rating INTEGER NOT NULL DEFAULT 5,
+        area TEXT NOT NULL DEFAULT 'Overall App',
+        message TEXT NOT NULL,
+        app_version TEXT DEFAULT '',
+        device_name TEXT DEFAULT '',
+        platform TEXT DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        is_deleted INTEGER DEFAULT 0
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_app_reviews_created ON app_reviews(created_at DESC)');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS focusy_quizzes (
+        id TEXT PRIMARY KEY,
+        course_code TEXT NOT NULL DEFAULT 'GENERAL',
+        topic TEXT NOT NULL,
+        source_origin TEXT NOT NULL DEFAULT 'my_notes',
+        questions_json TEXT NOT NULL,
+        best_score INTEGER DEFAULT 0,
+        last_score INTEGER DEFAULT 0,
+        attempt_count INTEGER DEFAULT 0,
+        missed_ids_json TEXT DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        is_deleted INTEGER DEFAULT 0
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_focusy_quizzes_course ON focusy_quizzes(course_code, updated_at DESC)');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS uplite_messages (
+        id TEXT PRIMARY KEY,
+        is_user INTEGER DEFAULT 0,
+        kind TEXT NOT NULL,
+        sender_label TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        target_type TEXT DEFAULT '',
+        target_id TEXT DEFAULT '',
+        course_code TEXT DEFAULT '',
+        payload_json TEXT DEFAULT '{}',
+        is_read INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_uplite_created ON uplite_messages(created_at DESC)');
+  }
+
+  Future<void> softDeletePrintWithdrawal(String id, String deviceId) async {
+    final db = await database;
+    final maps = await db.query('print_withdrawals', where: 'id = ?', whereArgs: [id]);
+    if (maps.isEmpty) return;
+    final w = PrintWithdrawal.fromMap(maps.first);
+    final updated = PrintWithdrawal(
+      id: w.id,
+      amount: w.amount,
+      reason: w.reason,
+      withdrawnAt: w.withdrawnAt,
+      createdAt: w.createdAt,
+      updatedAt: DateTime.now(),
+      isDeleted: true,
+    );
+    await db.transaction((txn) async {
+      await txn.insert('print_withdrawals', updated.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+      await recordSyncEvent(
+        entityType: 'print_withdrawal',
+        entityId: updated.id,
+        operation: 'delete',
+        payload: updated.toMap(),
+        originDeviceId: deviceId,
+        txn: txn,
+      );
+    });
+  }
+
+  Future<void> softDeletePrintResource(String id, String deviceId) async {
+    final db = await database;
+    final maps = await db.query('print_resources', where: 'id = ?', whereArgs: [id]);
+    if (maps.isEmpty) return;
+    final r = PrintResource.fromMap(maps.first);
+    final updated = PrintResource(
+      id: r.id,
+      resourceType: r.resourceType,
+      quantity: r.quantity,
+      unitCost: r.unitCost,
+      totalCost: r.totalCost,
+      notes: r.notes,
+      purchasedAt: r.purchasedAt,
+      createdAt: r.createdAt,
+      updatedAt: DateTime.now(),
+      isDeleted: true,
+    );
+    await db.transaction((txn) async {
+      await txn.insert('print_resources', updated.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+      await recordSyncEvent(
+        entityType: 'print_resource',
+        entityId: updated.id,
+        operation: 'delete',
+        payload: updated.toMap(),
+        originDeviceId: deviceId,
+        txn: txn,
+      );
+    });
+  }
+
+  // =================== APP REVIEWS & BUG FEEDBACK ===================
+  Future<List<AppReviewModel>> getAllAppReviews({bool includeDeleted = false}) async {
+    final db = await database;
+    final maps = await db.query(
+      'app_reviews',
+      where: includeDeleted ? null : 'is_deleted = 0',
+      orderBy: 'created_at DESC',
+    );
+    return maps.map((m) => AppReviewModel.fromMap(m)).toList();
+  }
+
+  Future<void> upsertAppReview(AppReviewModel review, String deviceId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.insert('app_reviews', review.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+      await recordSyncEvent(
+        entityType: 'app_review',
+        entityId: review.id,
+        operation: 'update',
+        payload: review.toMap(),
+        originDeviceId: deviceId,
+        txn: txn,
+      );
+    });
+    await exportAppReviewsJson();
+  }
+
+  Future<void> exportAppReviewsJson() async {
+    try {
+      final reviews = await getAllAppReviews();
+      final file = await AppStorage.instance.reviewsExportFile;
+      final likes = reviews.where((r) => !r.isBug).toList();
+      final bugs = reviews.where((r) => r.isBug).toList();
+      final avgLike = likes.isEmpty
+          ? 0.0
+          : likes.fold<int>(0, (s, r) => s + r.rating) / likes.length;
+      final payload = {
+        'updated_at': DateTime.now().toIso8601String(),
+        'total_reviews': reviews.length,
+        'like_count': likes.length,
+        'bug_count': bugs.length,
+        'avg_experience_rating': double.parse(avgLike.toStringAsFixed(2)),
+        'reviews': reviews.map((r) => r.toExportJson()).toList(),
+      };
+      await file.writeAsString(const JsonEncoder.withIndent('  ').convert(payload), flush: true);
+    } catch (e) {
+      debugPrint('exportAppReviewsJson error: $e');
+    }
+  }
+
+  // =================== FOCUSY 5Q ASSIMILATION QUIZZES ===================
+  Future<List<FocusyQuizSet>> getAllFocusyQuizzes({String? courseCode}) async {
+    final db = await database;
+    final maps = await db.query(
+      'focusy_quizzes',
+      where: 'is_deleted = 0',
+      orderBy: 'updated_at DESC',
+    );
+    final list = maps.map((m) => FocusyQuizSet.fromMap(m)).toList();
+    if (courseCode == null || courseCode.trim().isEmpty) return list;
+    final needle = VaultService.normalizeCode(courseCode);
+    return list
+        .where((q) => VaultService.normalizeCode(q.courseCode) == needle)
+        .toList();
+  }
+
+  Future<void> upsertFocusyQuiz(FocusyQuizSet quiz, String deviceId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.insert('focusy_quizzes', quiz.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+      await recordSyncEvent(
+        entityType: 'focusy_quiz',
+        entityId: quiz.id,
+        operation: 'update',
+        payload: quiz.toMap(),
+        originDeviceId: deviceId,
+        txn: txn,
+      );
+    });
+  }
+
+  // =================== UPLITE PROACTIVE STUDY INBOX ===================
+  Future<List<UpliteMessage>> getAllUpliteMessages({int limit = 160}) async {
+    final db = await database;
+    final maps = await db.query(
+      'uplite_messages',
+      orderBy: 'created_at ASC',
+      limit: limit,
+    );
+    return maps.map((m) => UpliteMessage.fromMap(m)).toList();
+  }
+
+  Future<int> getUnreadUpliteCount() async {
+    final db = await database;
+    final res = await db.rawQuery(
+      'SELECT COUNT(*) as c FROM uplite_messages WHERE is_user = 0 AND is_read = 0',
+    );
+    return (res.first['c'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<UpliteMessage?> getLatestUpliteMessage() async {
+    final db = await database;
+    final maps = await db.query(
+      'uplite_messages',
+      where: 'is_user = 0',
+      orderBy: 'created_at DESC',
+      limit: 1,
+    );
+    if (maps.isEmpty) return null;
+    return UpliteMessage.fromMap(maps.first);
+  }
+
+  Future<void> insertUpliteMessage(UpliteMessage msg) async {
+    final db = await database;
+    await db.insert('uplite_messages', msg.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> markAllUpliteRead() async {
+    final db = await database;
+    await db.update('uplite_messages', {'is_read': 1}, where: 'is_read = 0');
+  }
+
+  Future<void> clearUpliteMessages() async {
+    final db = await database;
+    await db.delete('uplite_messages');
+  }
+
+  // =================== LOSSLESS FEDERAL RESERVE -> NOTAK MIGRATION ===================
+  /// Migrates all legacy `debts` (+ `debt_payments`) and `debtors` (+ `debtor_payments`)
+  /// into two clean, permanent Markdown Notak notes (`Debts` & `Debtors`) under `GENERAL`.
+  /// Idempotent: checks deterministic note IDs (`migrated-fr-debts-v1`, `migrated-fr-debtors-v1`).
+  Future<({bool migratedDebts, bool migratedDebtors})> migrateFederalReserveToNotakNotes(
+    String deviceId,
+  ) async {
+    final db = await database;
+    const debtsNoteId = 'migrated-fr-debts-v1';
+    const debtorsNoteId = 'migrated-fr-debtors-v1';
+
+    bool createdDebts = false;
+    bool createdDebtors = false;
+
+    String fmtDate(dynamic ms) {
+      if (ms is! num || ms <= 0) return '-';
+      final dt = DateTime.fromMillisecondsSinceEpoch(ms.toInt());
+      return '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+    }
+
+    // 1. Migrate DEBTS (Who I Owe)
+    final existingDebtsNote = await getNoteById(debtsNoteId);
+    if (existingDebtsNote == null) {
+      final debtRows = await db.query('debts', where: 'is_deleted = 0', orderBy: 'borrow_date DESC');
+      final payRows = await db.query('debt_payments', where: 'is_deleted = 0', orderBy: 'payment_date ASC');
+
+      if (debtRows.isNotEmpty) {
+        final paymentsByDebt = <String, List<Map<String, dynamic>>>{};
+        for (final p in payRows) {
+          final did = (p['debt_id'] as String?) ?? '';
+          paymentsByDebt.putIfAbsent(did, () => []).add(p);
+        }
+
+        final active = <Map<String, dynamic>>[];
+        final settled = <Map<String, dynamic>>[];
+        double activeTotal = 0.0;
+        double settledTotal = 0.0;
+
+        for (final row in debtRows) {
+          final status = ((row['status'] as String?) ?? 'active').toLowerCase();
+          final borrowed = (row['total_borrowed'] as num?)?.toDouble() ?? 0.0;
+          final paid = (paymentsByDebt[row['id']] ?? const [])
+              .fold<double>(0.0, (s, p) => s + ((p['amount'] as num?)?.toDouble() ?? 0.0));
+          final remaining = (borrowed - paid).clamp(0.0, double.infinity);
+          if (status == 'settled' || remaining <= 0.01) {
+            settled.add({...row, '_paid': paid, '_rem': 0.0});
+            settledTotal += borrowed;
+          } else {
+            active.add({...row, '_paid': paid, '_rem': remaining});
+            activeTotal += remaining;
+          }
+        }
+
+        final buf = StringBuffer()
+          ..writeln('# Debts Ledger (Who I Owe)')
+          ..writeln()
+          ..writeln('> Migrated cleanly from Federal Reserve on ${fmtDate(DateTime.now().millisecondsSinceEpoch)}.')
+          ..writeln()
+          ..writeln('- **Active Outstanding Total:** \$${activeTotal.toStringAsFixed(2)} (${active.length} active)')
+          ..writeln('- **Settled Historical Total:** \$${settledTotal.toStringAsFixed(2)} (${settled.length} settled)')
+          ..writeln()
+          ..writeln('## Active Debts')
+          ..writeln();
+
+        if (active.isEmpty) {
+          buf.writeln('_No active debts remaining._\n');
+        } else {
+          buf.writeln('| Creditor | Borrowed | Paid | Remaining | Date | Notes |');
+          buf.writeln('| --- | ---: | ---: | ---: | --- | --- |');
+          for (final r in active) {
+            final noteText = ((r['notes'] as String?) ?? '').replaceAll('|', '/').trim();
+            buf.writeln(
+              '| ${r['creditor_name']} | \$${((r['total_borrowed'] as num?) ?? 0).toStringAsFixed(2)} '
+              '| \$${(r['_paid'] as double).toStringAsFixed(2)} '
+              '| **\$${(r['_rem'] as double).toStringAsFixed(2)}** '
+              '| ${fmtDate(r['borrow_date'])} | ${noteText.isEmpty ? "-" : noteText} |',
+            );
+          }
+          buf.writeln();
+        }
+
+        buf.writeln('## Settled Debts History');
+        buf.writeln();
+        if (settled.isEmpty) {
+          buf.writeln('_No settled debts recorded._\n');
+        } else {
+          buf.writeln('| Creditor | Amount | Borrowed Date | Notes / Payments |');
+          buf.writeln('| --- | ---: | --- | --- |');
+          for (final r in settled) {
+            final baseNote = ((r['notes'] as String?) ?? '').replaceAll('|', '/').trim();
+            final pays = paymentsByDebt[r['id']] ?? const [];
+            final payInfo = pays
+                .map((p) {
+                  final pn = ((p['notes'] as String?) ?? '').trim();
+                  return '\$${((p['amount'] as num?) ?? 0).toStringAsFixed(0)} on ${fmtDate(p['payment_date'])}${pn.isNotEmpty ? " ($pn)" : ""}';
+                })
+                .join('; ');
+            final combined = [
+              if (baseNote.isNotEmpty) baseNote,
+              if (payInfo.isNotEmpty) 'Paid: $payInfo',
+            ].join(' · ');
+            buf.writeln(
+              '| ${r['creditor_name']} | \$${((r['total_borrowed'] as num?) ?? 0).toStringAsFixed(2)} '
+              '| ${fmtDate(r['borrow_date'])} | ${combined.isEmpty ? "-" : combined} |',
+            );
+          }
+        }
+
+        final now = DateTime.now();
+        await upsertNote(
+          NoteModel(
+            id: debtsNoteId,
+            title: 'Debts',
+            content: buf.toString(),
+            courseCode: 'GENERAL',
+            topic: 'Finance Archive',
+            tags: const ['debts', 'finance', 'migrated'],
+            createdAt: now,
+            updatedAt: now,
+          ),
+          deviceId,
+        );
+        createdDebts = true;
+      }
+    }
+
+    // 2. Migrate DEBTORS (Who Owes Me)
+    final existingDebtorsNote = await getNoteById(debtorsNoteId);
+    if (existingDebtorsNote == null) {
+      final debtorRows = await db.query('debtors', where: 'is_deleted = 0', orderBy: 'date_lent DESC');
+      final debtorPayRows = await db.query('debtor_payments', where: 'is_deleted = 0', orderBy: 'payment_date ASC');
+
+      if (debtorRows.isNotEmpty) {
+        final paysByDebtor = <String, double>{};
+        for (final p in debtorPayRows) {
+          final id = (p['debtor_id'] as String?) ?? '';
+          paysByDebtor[id] = (paysByDebtor[id] ?? 0.0) + ((p['amount'] as num?)?.toDouble() ?? 0.0);
+        }
+
+        final active = <Map<String, dynamic>>[];
+        final settled = <Map<String, dynamic>>[];
+        double activeTotal = 0.0;
+        double settledTotal = 0.0;
+
+        for (final row in debtorRows) {
+          final status = ((row['status'] as String?) ?? 'active').toLowerCase();
+          final lent = (row['total_lent'] as num?)?.toDouble() ?? 0.0;
+          final paid = paysByDebtor[row['id']] ?? 0.0;
+          final rem = (lent - paid).clamp(0.0, double.infinity);
+          if (status == 'settled' || rem <= 0.01) {
+            settled.add({...row, '_paid': paid, '_rem': 0.0});
+            settledTotal += lent;
+          } else {
+            active.add({...row, '_paid': paid, '_rem': rem});
+            activeTotal += rem;
+          }
+        }
+
+        final buf = StringBuffer()
+          ..writeln('# Debtors Ledger (Who Owes Me)')
+          ..writeln()
+          ..writeln('> Migrated cleanly from Federal Reserve on ${fmtDate(DateTime.now().millisecondsSinceEpoch)}.')
+          ..writeln()
+          ..writeln('- **Active Owed to Me:** \$${activeTotal.toStringAsFixed(2)} (${active.length} active)')
+          ..writeln('- **Settled Historical Total:** \$${settledTotal.toStringAsFixed(2)} (${settled.length} settled)')
+          ..writeln()
+          ..writeln('## Active Debtors')
+          ..writeln();
+
+        if (active.isEmpty) {
+          buf.writeln('_No active debtors remaining._\n');
+        } else {
+          buf.writeln('| Person | Lent | Repaid | Owed | Date Lent | Notes |');
+          buf.writeln('| --- | ---: | ---: | ---: | --- | --- |');
+          for (final r in active) {
+            final noteText = ((r['notes'] as String?) ?? '').replaceAll('|', '/').trim();
+            final phone = ((r['phone'] as String?) ?? '').trim();
+            final who = phone.isNotEmpty ? '${r['name']} ($phone)' : '${r['name']}';
+            buf.writeln(
+              '| $who | \$${((r['total_lent'] as num?) ?? 0).toStringAsFixed(2)} '
+              '| \$${(r['_paid'] as double).toStringAsFixed(2)} '
+              '| **\$${(r['_rem'] as double).toStringAsFixed(2)}** '
+              '| ${fmtDate(r['date_lent'])} | ${noteText.isEmpty ? "-" : noteText} |',
+            );
+          }
+          buf.writeln();
+        }
+
+        buf.writeln('## Settled Debtors History');
+        buf.writeln();
+        if (settled.isEmpty) {
+          buf.writeln('_No settled debtors recorded._\n');
+        } else {
+          buf.writeln('| Person | Amount | Date Lent | Notes |');
+          buf.writeln('| --- | ---: | --- | --- |');
+          for (final r in settled) {
+            final noteText = ((r['notes'] as String?) ?? '').replaceAll('|', '/').trim();
+            buf.writeln(
+              '| ${r['name']} | \$${((r['total_lent'] as num?) ?? 0).toStringAsFixed(2)} '
+              '| ${fmtDate(r['date_lent'])} | ${noteText.isEmpty ? "-" : noteText} |',
+            );
+          }
+        }
+
+        final now = DateTime.now();
+        await upsertNote(
+          NoteModel(
+            id: debtorsNoteId,
+            title: 'Debtors',
+            content: buf.toString(),
+            courseCode: 'GENERAL',
+            topic: 'Finance Archive',
+            tags: const ['debtors', 'finance', 'migrated'],
+            createdAt: now,
+            updatedAt: now,
+          ),
+          deviceId,
+        );
+        createdDebtors = true;
+      }
+    }
+
+    return (migratedDebts: createdDebts, migratedDebtors: createdDebtors);
   }
 }

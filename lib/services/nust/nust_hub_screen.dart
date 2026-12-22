@@ -6,7 +6,7 @@ import '../timio/timio_screen.dart';
 import '../notak/notak_screen.dart';
 import '../ulwazi/ulwazi_screen.dart';
 import '../focus_room/focus_room_hub_screen.dart';
-import '../notak/course_management_screen.dart';
+import '../courses/all_courses_hub_screen.dart';
 import '../fr/widgets/p2p_sync_pill.dart';
 
 class NustHubScreen extends StatefulWidget {
@@ -72,7 +72,7 @@ class _NustHubScreenState extends State<NustHubScreen> {
       const NotakScreen(),
       const UlwaziScreen(),
       const FocusRoomHubScreen(),
-      const CourseManagementScreen(),
+      const AllCoursesHubScreen(),
     ];
 
     return Scaffold(

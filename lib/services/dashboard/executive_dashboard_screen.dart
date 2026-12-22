@@ -9,7 +9,8 @@ import '../../core/p2p/discovery_service.dart';
 import '../../core/p2p/sync_engine.dart';
 import '../../core/theme/theme.dart';
 import '../focus/focus_room_screen.dart';
-import '../fr/fr_service_screen.dart';
+import '../uplite/uplite_screen.dart';
+import '../uplite/uplite_service.dart';
 import '../mshare/mshare_screen.dart';
 import '../nust/nust_hub_screen.dart';
 import '../printing/printcraft_screen.dart';
@@ -485,14 +486,26 @@ class _ExecutiveDashboardScreenState extends State<ExecutiveDashboardScreen> {
           onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const NustHubScreen())),
         ),
 
-        // 2. Debts Ledger (Federal Reserve)
-        _buildServiceTile(
-          title: 'Debts & Debtors',
-          subtitle: 'Who I Owe / Who Owes Me',
-          icon: Icons.account_balance_wallet_rounded,
-          accentColor: AppColors.emerald,
-          badgeText: 'Debts Only',
-          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const FrServiceScreen())),
+        // 2. Uplite (Proactive Study Messenger)
+        AnimatedBuilder(
+          animation: UpliteService.instance,
+          builder: (_, _) {
+            final unread = UpliteService.instance.unreadCount;
+            final latest = UpliteService.instance.latestIncoming;
+            return _buildServiceTile(
+              title: 'Uplite',
+              subtitle: latest != null
+                  ? (latest.title.isNotEmpty ? latest.title : latest.body)
+                  : 'Notes, Books & 3-Day Pulse',
+              icon: Icons.bolt_rounded,
+              accentColor: AppColors.emerald,
+              badgeText: unread > 0 ? '$unread New' : 'Live Inbox',
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const UpliteScreen()),
+              ),
+            );
+          },
         ),
 
         // 3. PrintCraft

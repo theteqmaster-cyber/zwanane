@@ -631,27 +631,28 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
       await tester.pump();
 
-      // Ground floor Normal Dashboard is visible; upstairs Focus Room is hidden
-      expect(find.text('Focus Room'), findsNothing);
+      // Ground floor Normal Dashboard is visible; Focus Room is closed
+      expect(find.byKey(const Key('dashboard_switch_focus_room')), findsOneWidget);
+      expect(find.byKey(const Key('dashboard_top_focus_pull_handle')), findsNothing);
 
-      // Slide open hidden upstairs Focus Room
+      // Open Focus Room cleanly via AppNavigation.toFocusRoom
       AppNavigation.toFocusRoom(null);
       await tester.pump();
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 180)));
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.text('Focus Room'), findsOneWidget);
-      expect(find.text('Scroll from bottom to raise Dashboard'), findsOneWidget);
+      expect(find.text('Active Study Rooms'), findsOneWidget);
+      expect(find.text('Scroll from bottom to raise Dashboard'), findsNothing);
+      expect(find.byKey(const Key('focus_room_bottom_raise_handle')), findsNothing);
+      expect(find.byKey(const Key('focus_room_return_dashboard_btn')), findsOneWidget);
 
-      // Raise Normal Dashboard back up via the bottom cue
-      await tester.ensureVisible(find.text('Scroll from bottom to raise Dashboard'));
-      await tester.pump(const Duration(milliseconds: 100));
-      await tester.tap(find.text('Scroll from bottom to raise Dashboard'));
+      // Return to Normal Dashboard cleanly via the header Dashboard button
+      await tester.tap(find.byKey(const Key('focus_room_return_dashboard_btn')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
 
       expect(AppNavigation.focusRoomOpen.value, isFalse);
-      expect(find.text('Focus Room'), findsNothing);
+      expect(find.text('Active Study Rooms'), findsNothing);
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
       await tester.pump(const Duration(milliseconds: 250));
     });

@@ -215,6 +215,49 @@ class AppStorage {
     return File(join(dir.path, 'ANALYTICS_PLAYBOOK.md'));
   }
 
+  /// Folder for mReceipt Local Sanitization Workbench & Zero-Rebuild Spending Analytics:
+  /// ~/Zwanane/mreceipt_analytics/
+  Future<Directory> get mReceiptAnalyticsDir async {
+    final root = await rootDir;
+    final dir = Directory(join(root.path, 'mreceipt_analytics'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  Future<File> get mReceiptRawExportFile async {
+    final dir = await mReceiptAnalyticsDir;
+    return File(join(dir.path, 'raw_export.json'));
+  }
+
+  Future<File> get mReceiptSanitizedCsvFile async {
+    final dir = await mReceiptAnalyticsDir;
+    return File(join(dir.path, 'sanitized_receipts.csv'));
+  }
+
+  Future<File> get mReceiptSanitizedJsonFile async {
+    final dir = await mReceiptAnalyticsDir;
+    return File(join(dir.path, 'sanitized_overrides.json'));
+  }
+
+  Future<File> get mReceiptBlueprintFile async {
+    final dir = await mReceiptAnalyticsDir;
+    return File(join(dir.path, 'spending_blueprint.json'));
+  }
+
+  Future<File> get mReceiptPlaybookFile async {
+    final dir = await mReceiptAnalyticsDir;
+    return File(join(dir.path, 'MRECEIPT_PLAYBOOK.md'));
+  }
+
+  /// Human-readable synced export of Zwanane App Reviews & Bug Reports:
+  /// ~/Zwanane/zwanane_reviews.json
+  Future<File> get reviewsExportFile async {
+    final root = await rootDir;
+    return File(join(root.path, 'zwanane_reviews.json'));
+  }
+
   /// Saves a lecture note as a clean Markdown (.md) file inside ~/Zwanane/notes/
   Future<File?> exportNoteToMarkdown(NoteModel note) async {
     try {

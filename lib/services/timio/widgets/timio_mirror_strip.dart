@@ -130,13 +130,17 @@ class TimioMirrorStrip extends StatelessWidget {
                                     ),
                                   ),
                                   const SizedBox(width: 6),
-                                  Text(
-                                    'TIMIO 48H',
-                                    style: TextStyle(
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: 0.5,
-                                      color: AppColors.textMuted,
+                                  Flexible(
+                                    child: Text(
+                                      'TIMIO 48H',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0.5,
+                                        color: AppColors.textMuted,
+                                      ),
                                     ),
                                   ),
                                 ],

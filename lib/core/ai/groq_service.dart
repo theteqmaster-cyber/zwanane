@@ -1,315 +1,522 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/focusy_message.dart';
-import 'search_service.dart';
 
-class FocusyResponse {
+class GroqResponse {
   final String content;
   final String modelUsed;
   final List<String> sourcesUsed;
-  final String? autoSwitchedFrom; // If model was decommissioned and auto-switched
+  final String? autoSwitchedFrom;
+  final int totalTokens;
 
-  const FocusyResponse({
+  GroqResponse({
     required this.content,
     required this.modelUsed,
     this.sourcesUsed = const [],
     this.autoSwitchedFrom,
+    this.totalTokens = 0,
   });
 }
 
+/// High-speed, resilient pure-Dart (`dart:io`) Groq Cloud Inference Client for Focusy AI.
+/// Upgraded in v1.1.4 Finale:
+/// - Zero extra package dependencies (pure `HttpClient`)
+/// - Fixes duplicate user-prompt bug
+/// - Live SSE token streaming (`stream: true`)
+/// - Resilient multi-model failover on 429, 502/503, timeouts, empty replies & 404 decommissioned
+/// - Adaptive output token budget (1200–1700) + `reasoning_effort: "low"` for reasoning models
+/// - Course-scoped compact web search (3 dense bullets, never hijacks study queries)
 class GroqService {
   static final GroqService instance = GroqService._internal();
   GroqService._internal();
 
-  static const String _defaultApiKey = String.fromEnvironment('ZWANANE_GROQ_API_KEY', defaultValue: '');
+  static const String _prefApiKey = 'focusy_groq_api_key';
+  static const String _prefModel = 'focusy_groq_model';
+
+  static const String _defaultApiKey =
+      String.fromEnvironment('ZWANANE_GROQ_API_KEY', defaultValue: '');
+
   static const String _defaultModel = 'openai/gpt-oss-120b';
 
   static const List<String> _fallbackModels = [
     'openai/gpt-oss-120b',
-    'openai/gpt-oss-20b',
-    'qwen/qwen3.8-27b',
-    'allam-2-7b',
     'llama-3.3-70b-versatile',
     'llama-3.1-8b-instant',
+    'openai/gpt-oss-20b',
+    'qwen/qwen3.8-27b',
+    'qwen/qwen3-32b',
+    'gemma2-9b-it',
   ];
 
-  static const String _systemPrompt = '''
-You are Focusy AI, the sharp, intelligent, and chill academic & productivity companion built into Zwanane.
-Core Guidelines:
-1. Deliver a clear, engaging, and condensed response of approximately 150 to 200 words maximum.
-2. Tone: Friendly, cool, insightful, and easy to digest. Avoid stuffy academic boilerplate, but never be rude, blunt, or dismissively brief.
-3. Structure: Highlight key takeaways or bullet points where it makes reading effortless.
-4. If Real-time Web Grounding context is provided, ground your answer in those factual details.
-''';
+  List<String> _cachedModels = List<String>.from(_fallbackModels);
 
-  String? _cachedApiKey;
-  String? _cachedModel;
-  List<String> _availableModels = [];
+  List<String> get cachedAvailableModels => List.unmodifiable(_cachedModels);
+
+  static bool _isReasoningModel(String model) {
+    final lower = model.toLowerCase();
+    return lower.contains('gpt-oss') ||
+        lower.contains('qwen3') ||
+        lower.contains('deepseek-r1');
+  }
 
   Future<String> get apiKey async {
-    if (_cachedApiKey != null) return _cachedApiKey!;
     final prefs = await SharedPreferences.getInstance();
-    _cachedApiKey = prefs.getString('focusy_api_key') ?? _defaultApiKey;
-    return _cachedApiKey!;
+    final saved = prefs.getString(_prefApiKey);
+    if (saved != null && saved.trim().isNotEmpty) return saved.trim();
+    return _defaultApiKey;
   }
 
   Future<void> setApiKey(String key) async {
-    _cachedApiKey = key.trim();
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('focusy_api_key', _cachedApiKey!);
+    await prefs.setString(_prefApiKey, key.trim());
   }
 
   Future<String> get currentModel async {
-    if (_cachedModel != null) return _cachedModel!;
     final prefs = await SharedPreferences.getInstance();
-    _cachedModel = prefs.getString('focusy_active_model') ?? _defaultModel;
-    return _cachedModel!;
+    return prefs.getString(_prefModel) ?? _defaultModel;
   }
 
   Future<void> setModel(String model) async {
-    _cachedModel = model.trim();
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('focusy_active_model', _cachedModel!);
+    await prefs.setString(_prefModel, model.trim());
   }
 
-  List<String> get cachedAvailableModels => _availableModels.isNotEmpty ? _availableModels : _fallbackModels;
+  Future<({int statusCode, String body})> _httpGet(
+    String url, {
+    Map<String, String> headers = const {},
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+      headers.forEach((k, v) => req.headers.set(k, v));
+      final res = await req.close().timeout(timeout);
+      final body = await res.transform(utf8.decoder).join().timeout(timeout);
+      return (statusCode: res.statusCode, body: body);
+    } finally {
+      client.close(force: true);
+    }
+  }
 
-  /// Fetch all active models live from Groq API so users can choose
-  /// and the app never breaks when models get decommissioned.
   Future<List<String>> fetchAvailableModels() async {
     final key = await apiKey;
-    final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 4);
-
+    if (key.isEmpty) return List<String>.from(_cachedModels);
     try {
-      final uri = Uri.parse('https://api.groq.com/openai/v1/models');
-      final request = await client.getUrl(uri);
-      request.headers.set('Authorization', 'Bearer $key');
-      final response = await request.close();
-
-      if (response.statusCode == 200) {
-        final body = await response.transform(utf8.decoder).join();
-        final json = jsonDecode(body) as Map<String, dynamic>;
-        final data = json['data'] as List?;
-        if (data != null) {
-          final List<String> textModels = [];
-          for (final item in data) {
-            final active = item['active'] == true;
-            final id = item['id'] as String?;
-            final outModalities = (item['output_modalities'] as List?)?.map((e) => e.toString()).toList() ?? [];
-
-            // Filter for text generation chat models (exclude audio/whisper/guard)
-            if (active && id != null && outModalities.contains('text') && !id.contains('whisper') && !id.contains('guard')) {
-              textModels.add(id);
-            }
-          }
-          if (textModels.isNotEmpty) {
-            _availableModels = textModels;
-            return textModels;
-          }
+      final res = await _httpGet(
+        'https://api.groq.com/openai/v1/models',
+        headers: {
+          'Authorization': 'Bearer $key',
+          'Content-Type': 'application/json',
+        },
+        timeout: const Duration(seconds: 10),
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        final List<dynamic> list = data['data'] ?? [];
+        final models = list
+            .map((e) => e['id'] as String)
+            .where((id) =>
+                !id.contains('whisper') &&
+                !id.contains('guard') &&
+                !id.contains('vision') &&
+                !id.contains('tts') &&
+                !id.contains('playai'))
+            .toList();
+        if (models.isNotEmpty) {
+          models.sort();
+          _cachedModels = models;
+          return models;
         }
-      } else {
-        await response.drain<void>().catchError((_) {});
       }
-    } catch (_) {} finally {
-      client.close();
+    } catch (e) {
+      debugPrint('GroqService: Failed fetching live models: $e');
     }
-    return _fallbackModels;
+    return List<String>.from(_cachedModels);
   }
 
-  /// Sends a prompt to Groq API.
-  /// Handles web grounding, custom system prompts (e.g. CourseVault injection),
-  /// and resilient auto-fallback if the model has been decommissioned.
-  Future<FocusyResponse> sendMessage({
-    required String prompt,
-    required List<FocusyMessage> history,
-    bool enableWebSearch = false,
-    String? systemPromptOverride,
-    String? modelOverride,
-    bool jsonMode = false,
-    int maxTokens = 650,
+  /// Compact course-scoped web search via DuckDuckGo Instant Answer + Wikipedia summary.
+  Future<({String snippet, List<String> sources})> _performWebSearch(
+    String rawQuery, {
+    String? courseScope,
   }) async {
-    String model = (modelOverride != null && modelOverride.trim().isNotEmpty)
-        ? modelOverride.trim()
-        : await currentModel;
-    final key = await apiKey;
-    List<String> sources = [];
-    String groundedPrompt = prompt;
+    final sources = <String>[];
+    final bullets = <String>[];
 
-    // 1. Web Grounding (if requested)
-    if (enableWebSearch) {
-      try {
-        final snippets = await SearchService.instance.search(prompt);
-        if (snippets.isNotEmpty) {
-          final buffer = StringBuffer();
-          buffer.writeln('[Real-time Web Search Results]');
-          for (int i = 0; i < snippets.length; i++) {
-            buffer.writeln('${i + 1}. ${snippets[i].snippet}');
-            sources.add(snippets[i].snippet.length > 60 ? '${snippets[i].snippet.substring(0, 58)}...' : snippets[i].snippet);
+    final cleanQ = rawQuery.trim();
+    final scopedQuery = (courseScope != null &&
+            courseScope.trim().isNotEmpty &&
+            cleanQ.split(RegExp(r'\s+')).length <= 5 &&
+            !cleanQ.toLowerCase().contains(courseScope.toLowerCase()))
+        ? '$cleanQ $courseScope'
+        : cleanQ;
+
+    try {
+      final encoded = Uri.encodeComponent(scopedQuery);
+      final res = await _httpGet(
+        'https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1',
+        timeout: const Duration(seconds: 5),
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        final abs = (data['AbstractText'] as String? ?? '').trim();
+        if (abs.isNotEmpty) {
+          bullets.add(abs.length > 360 ? '${abs.substring(0, 360)}...' : abs);
+          final absUrl = (data['AbstractURL'] as String? ?? '').trim();
+          final absSrc = (data['AbstractSource'] as String? ?? 'Web').trim();
+          if (absUrl.isNotEmpty) {
+            sources.add('web:$absSrc|$absUrl');
           }
-          buffer.writeln('[End of Web Search Results]\n');
-          buffer.writeln('User Question: $prompt');
-          groundedPrompt = buffer.toString();
+        }
+        final topics = (data['RelatedTopics'] as List<dynamic>? ?? const []);
+        for (final t in topics.take(2)) {
+          if (t is Map && t['Text'] != null) {
+            final txt = (t['Text'] as String).trim();
+            if (txt.isNotEmpty) {
+              bullets.add(txt.length > 220 ? '${txt.substring(0, 220)}...' : txt);
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (bullets.isEmpty) {
+      try {
+        final searchTitle = scopedQuery
+            .replaceAll(
+                RegExp(r'^(what is|define|explain|how does|why)\s+',
+                    caseSensitive: false),
+                '')
+            .trim();
+        if (searchTitle.isNotEmpty) {
+          final wikiSearch = await _httpGet(
+            'https://en.wikipedia.org/w/api.php?action=opensearch&search=${Uri.encodeComponent(searchTitle)}&limit=1&format=json',
+            timeout: const Duration(seconds: 5),
+          );
+          if (wikiSearch.statusCode == 200) {
+            final arr = jsonDecode(wikiSearch.body);
+            if (arr is List && arr.length >= 4) {
+              final titles = arr[1] as List;
+              final urls = arr[3] as List;
+              if (titles.isNotEmpty) {
+                final topTitle = Uri.encodeComponent(titles.first.toString());
+                final sumRes = await _httpGet(
+                  'https://en.wikipedia.org/api/rest_v1/page/summary/$topTitle',
+                  timeout: const Duration(seconds: 5),
+                );
+                if (sumRes.statusCode == 200) {
+                  final sumData = jsonDecode(sumRes.body);
+                  final extract = (sumData['extract'] as String? ?? '').trim();
+                  if (extract.isNotEmpty) {
+                    bullets.add(
+                        extract.length > 420 ? '${extract.substring(0, 420)}...' : extract);
+                    final url = urls.isNotEmpty
+                        ? urls.first.toString()
+                        : 'https://en.wikipedia.org';
+                    sources.add('web:Wikipedia|$url');
+                  }
+                }
+              }
+            }
+          }
         }
       } catch (_) {}
     }
 
-    // 2. Perform Request with Auto-Fallback
-    try {
-      final res = await _executeChat(
-        key: key,
-        model: model,
-        groundedPrompt: groundedPrompt,
-        history: history,
-        systemPrompt: systemPromptOverride ?? _systemPrompt,
-        jsonMode: jsonMode,
-        maxTokens: maxTokens,
-      );
-      return FocusyResponse(
-        content: _cleanReasoningOutput(res),
-        modelUsed: model,
-        sourcesUsed: sources,
-      );
-    } catch (e) {
-      final errStr = e.toString().toLowerCase();
-      // Check if model was decommissioned or not found
-      if (errStr.contains('model_not_found') || errStr.contains('does not exist') || errStr.contains('decommissioned') || errStr.contains('404')) {
-        // Auto-switch to next active model!
-        final liveModels = await fetchAvailableModels();
-        String fallbackModel = liveModels.firstWhere(
-          (m) => m != model,
-          orElse: () => 'openai/gpt-oss-20b',
-        );
+    final compact = bullets.take(3).map((b) => '- $b').join('\n');
+    return (snippet: compact, sources: sources);
+  }
 
-        if (modelOverride == null || modelOverride.trim().isEmpty) {
-          await setModel(fallbackModel);
+  List<Map<String, String>> _buildMessagesPayload({
+    required String prompt,
+    required List<FocusyMessage> history,
+    required String systemPrompt,
+    required String webSnippet,
+  }) {
+    final messages = <Map<String, String>>[
+      {'role': 'system', 'content': systemPrompt},
+    ];
+
+    final cleanedHistory = history
+        .where((m) =>
+            !m.isDeleted &&
+            m.content.trim().isNotEmpty &&
+            !m.content.startsWith('Unable to complete'))
+        .toList();
+
+    if (cleanedHistory.isNotEmpty &&
+        cleanedHistory.last.isUser &&
+        cleanedHistory.last.content.trim() == prompt.trim()) {
+      cleanedHistory.removeLast();
+    }
+
+    final recent = cleanedHistory.length > 10
+        ? cleanedHistory.sublist(cleanedHistory.length - 10)
+        : cleanedHistory;
+
+    for (final m in recent) {
+      final text =
+          m.content.length > 900 ? '${m.content.substring(0, 900)}...' : m.content;
+      messages.add({'role': m.role, 'content': text});
+    }
+
+    final userContent = webSnippet.isNotEmpty
+        ? '[WEB CONCEPTS SNAPSHOT]\n$webSnippet\n\nUser Question: $prompt'
+        : prompt;
+    messages.add({'role': 'user', 'content': userContent});
+    return messages;
+  }
+
+  List<String> _buildFailoverOrder(String activeModel) {
+    final ordered = <String>[activeModel];
+    for (final m in _fallbackModels) {
+      if (!ordered.contains(m)) ordered.add(m);
+    }
+    return ordered;
+  }
+
+  Future<GroqResponse> sendMessage({
+    required String prompt,
+    required List<FocusyMessage> history,
+    bool enableWebSearch = false,
+    String? courseScope,
+    String? systemPromptOverride,
+    int maxTokens = 1500,
+    void Function(String accumulatedText)? onDelta,
+  }) async {
+    final key = await apiKey;
+    if (key.isEmpty) {
+      throw Exception(
+          'Groq API key is not configured. Tap the Tune icon in Focusy AI to add your key.');
+    }
+
+    final activeModel = await currentModel;
+    final webSources = <String>[];
+    String webSnippet = '';
+
+    if (enableWebSearch && prompt.trim().length > 3) {
+      final web = await _performWebSearch(prompt, courseScope: courseScope);
+      webSnippet = web.snippet;
+      webSources.addAll(web.sources);
+    }
+
+    final systemPrompt = systemPromptOverride ??
+        'You are Focusy AI inside Zwanane — sharp, clear, structured, and exam-accurate.';
+
+    final messages = _buildMessagesPayload(
+      prompt: prompt,
+      history: history,
+      systemPrompt: systemPrompt,
+      webSnippet: webSnippet,
+    );
+
+    final candidates = _buildFailoverOrder(activeModel);
+    Object? lastError;
+
+    for (int i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      try {
+        final result = onDelta != null
+            ? await _executeStreamingCompletion(
+                key: key,
+                model: candidate,
+                messages: messages,
+                maxTokens: maxTokens,
+                onDelta: onDelta,
+              )
+            : await _executeCompletion(
+                key: key,
+                model: candidate,
+                messages: messages,
+                maxTokens: maxTokens,
+              );
+
+        if (result.content.trim().isEmpty) {
+          lastError = Exception('Empty reply from $candidate');
+          continue;
         }
-        final retryRes = await _executeChat(
-          key: key,
-          model: fallbackModel,
-          groundedPrompt: groundedPrompt,
-          history: history,
-          systemPrompt: systemPromptOverride ?? _systemPrompt,
-          jsonMode: jsonMode,
-          maxTokens: maxTokens,
-        );
 
-        return FocusyResponse(
-          content: _cleanReasoningOutput(retryRes),
-          modelUsed: fallbackModel,
-          sourcesUsed: sources,
-          autoSwitchedFrom: model,
+        return GroqResponse(
+          content: result.content.trim(),
+          modelUsed: candidate,
+          sourcesUsed: webSources,
+          autoSwitchedFrom: i > 0 ? activeModel : null,
+          totalTokens: result.totalTokens,
         );
+      } catch (e) {
+        lastError = e;
+        final errLower = e.toString().toLowerCase();
+        if (errLower.contains('401') || errLower.contains('invalid api key')) {
+          rethrow;
+        }
+        debugPrint('GroqService: Model $candidate failed ($e), trying next fallback...');
       }
-      rethrow;
+    }
+
+    throw Exception('All Groq models failed right now: $lastError');
+  }
+
+  Future<({String content, int totalTokens})> _executeStreamingCompletion({
+    required String key,
+    required String model,
+    required List<Map<String, String>> messages,
+    required int maxTokens,
+    required void Function(String accumulated) onDelta,
+  }) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
+    try {
+      final bodyMap = <String, dynamic>{
+        'model': model,
+        'messages': messages,
+        'temperature': 0.35,
+        'max_tokens': maxTokens,
+        'stream': true,
+      };
+      if (_isReasoningModel(model)) {
+        bodyMap['reasoning_effort'] = 'low';
+      }
+
+      final req = await client
+          .postUrl(Uri.parse('https://api.groq.com/openai/v1/chat/completions'))
+          .timeout(const Duration(seconds: 30));
+      req.headers.set('Authorization', 'Bearer $key');
+      req.headers.set('Content-Type', 'application/json');
+      req.headers.set('Accept', 'text/event-stream');
+      req.add(utf8.encode(jsonEncode(bodyMap)));
+
+      final res = await req.close().timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200) {
+        final errBody = await res.transform(utf8.decoder).join();
+        throw Exception('HTTP ${res.statusCode}: $errBody');
+      }
+
+      final buf = StringBuffer();
+      int tokens = 0;
+
+      await for (final line in res
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .timeout(const Duration(seconds: 30))) {
+        final trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        final payload = trimmed.substring(5).trim();
+        if (payload == '[DONE]' || payload.isEmpty) continue;
+        try {
+          final parsed = jsonDecode(payload);
+          if (parsed is Map<String, dynamic>) {
+            final choices = parsed['choices'] as List<dynamic>? ?? const [];
+            if (choices.isNotEmpty) {
+              final delta = choices.first['delta'] as Map<String, dynamic>?;
+              final chunk = delta?['content'] as String?;
+              if (chunk != null && chunk.isNotEmpty) {
+                buf.write(chunk);
+                onDelta(buf.toString());
+              }
+            }
+            final usage = parsed['x_groq']?['usage'] ?? parsed['usage'];
+            if (usage is Map<String, dynamic> && usage['total_tokens'] is num) {
+              tokens = (usage['total_tokens'] as num).toInt();
+            }
+          }
+        } catch (_) {}
+      }
+
+      final finalText = buf.toString();
+      if (tokens == 0 && finalText.isNotEmpty) {
+        tokens = (finalText.length / 4).ceil();
+      }
+      return (content: finalText, totalTokens: tokens);
+    } finally {
+      client.close(force: true);
     }
   }
 
-  /// Stateless one-shot helper used by Quick Quiz & Morning Press daily digest.
+  Future<({String content, int totalTokens})> _executeCompletion({
+    required String key,
+    required String model,
+    required List<Map<String, String>> messages,
+    required int maxTokens,
+    bool jsonMode = false,
+    double temperature = 0.35,
+  }) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
+    try {
+      final bodyMap = <String, dynamic>{
+        'model': model,
+        'messages': messages,
+        'temperature': temperature,
+        'max_tokens': maxTokens,
+      };
+      if (jsonMode) {
+        bodyMap['response_format'] = {'type': 'json_object'};
+      }
+      if (_isReasoningModel(model)) {
+        bodyMap['reasoning_effort'] = 'low';
+      }
+
+      final req = await client
+          .postUrl(Uri.parse('https://api.groq.com/openai/v1/chat/completions'))
+          .timeout(const Duration(seconds: 30));
+      req.headers.set('Authorization', 'Bearer $key');
+      req.headers.set('Content-Type', 'application/json');
+      req.add(utf8.encode(jsonEncode(bodyMap)));
+
+      final res = await req.close().timeout(const Duration(seconds: 30));
+      final body = await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200) {
+        throw Exception('HTTP ${res.statusCode}: $body');
+      }
+
+      final data = jsonDecode(body);
+      final content = (data['choices']?[0]?['message']?['content'] as String?) ?? '';
+      final usage = data['usage'] as Map<String, dynamic>?;
+      final tokens =
+          (usage?['total_tokens'] as num?)?.toInt() ?? (content.length / 4).ceil();
+      return (content: content, totalTokens: tokens);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Lightweight one-shot prompt (for structured JSON quizzes, Morning Press curation, etc.)
+  /// with optional [modelOverride] and full multi-model failover.
   Future<String?> runOneShotPrompt({
     required String systemPrompt,
     required String userPrompt,
+    bool jsonMode = false,
+    int maxTokens = 1100,
+    double temperature = 0.25,
     String? modelOverride,
-    bool jsonMode = false,
-    int maxTokens = 700,
   }) async {
-    try {
-      final res = await sendMessage(
-        prompt: userPrompt,
-        history: const [],
-        enableWebSearch: false,
-        systemPromptOverride: systemPrompt,
-        modelOverride: modelOverride,
-        jsonMode: jsonMode,
-        maxTokens: maxTokens,
-      );
-      return res.content;
-    } catch (_) {
-      return null;
+    final key = await apiKey;
+    if (key.isEmpty) return null;
+    final leadModel = (modelOverride != null && modelOverride.trim().isNotEmpty)
+        ? modelOverride.trim()
+        : await currentModel;
+    final candidates = _buildFailoverOrder(leadModel);
+    final messages = [
+      {'role': 'system', 'content': systemPrompt},
+      {'role': 'user', 'content': userPrompt},
+    ];
+
+    for (final candidate in candidates) {
+      try {
+        final res = await _executeCompletion(
+          key: key,
+          model: candidate,
+          messages: messages,
+          maxTokens: maxTokens,
+          jsonMode: jsonMode,
+          temperature: temperature,
+        );
+        if (res.content.trim().isNotEmpty) return res.content.trim();
+      } catch (e) {
+        debugPrint('GroqService one-shot failover ($candidate): $e');
+      }
     }
-  }
-
-  Future<String> _executeChat({
-    required String key,
-    required String model,
-    required String groundedPrompt,
-    required List<FocusyMessage> history,
-    required String systemPrompt,
-    bool jsonMode = false,
-    int maxTokens = 650,
-  }) async {
-    final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 15);
-
-    try {
-      final uri = Uri.parse('https://api.groq.com/openai/v1/chat/completions');
-      final request = await client.postUrl(uri);
-      request.headers.set('Authorization', 'Bearer $key');
-      request.headers.set('Content-Type', 'application/json; charset=utf-8');
-
-      final messages = <Map<String, String>>[
-        {'role': 'system', 'content': systemPrompt},
-      ];
-
-      // Append past conversation turns for context (excluding the prompt currently being answered)
-      final pastTurns = (history.isNotEmpty && history.last.role == 'user')
-          ? history.sublist(0, history.length - 1)
-          : history;
-      final recentHistory = pastTurns.length > 6 ? pastTurns.sublist(pastTurns.length - 6) : pastTurns;
-      for (final msg in recentHistory) {
-        messages.add({
-          'role': msg.role,
-          'content': msg.content,
-        });
-      }
-
-      // Append latest user message (with web grounding context)
-      messages.add({
-        'role': 'user',
-        'content': groundedPrompt,
-      });
-
-      final payloadMap = <String, dynamic>{
-        'model': model,
-        'messages': messages,
-        'max_tokens': maxTokens,
-        'temperature': jsonMode ? 0.35 : 0.7,
-      };
-      if (jsonMode) {
-        payloadMap['response_format'] = {'type': 'json_object'};
-      }
-      final payload = jsonEncode(payloadMap);
-
-      // Write raw UTF-8 bytes to prevent ArgumentError with Unicode/smart quotes/em-dashes
-      request.add(utf8.encode(payload));
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-
-      if (response.statusCode == 200) {
-        final json = jsonDecode(body) as Map<String, dynamic>;
-        final choices = json['choices'] as List?;
-        if (choices != null && choices.isNotEmpty) {
-          final content = choices[0]['message']?['content'] as String?;
-          if (content != null && content.isNotEmpty) {
-            return content.trim();
-          }
-        }
-        return 'No response content generated.';
-      } else {
-        throw HttpException('Groq API Error (${response.statusCode}): $body');
-      }
-    } finally {
-      client.close();
-    }
-  }
-
-  /// Removes internal reasoning tags e.g. `<think>...</think>` if returned by reasoning models.
-  String _cleanReasoningOutput(String text) {
-    var cleaned = text.replaceAll(RegExp(r'<think>[\s\S]*?<\/think>', caseSensitive: false), '').trim();
-    if (cleaned.isEmpty && text.isNotEmpty) return text.trim();
-    return cleaned;
+    return null;
   }
 }

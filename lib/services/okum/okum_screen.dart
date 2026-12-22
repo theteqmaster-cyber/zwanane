@@ -9,6 +9,8 @@ import '../../core/export/zwanane_pdf_generator.dart';
 import '../../core/markdown/markdown_aware_text_controller.dart';
 import '../../core/markdown/zwanane_markdown_helper.dart';
 import '../../core/markdown/zwanane_markdown_view.dart';
+import '../../core/models/course_model.dart';
+import '../../core/models/document_model.dart';
 import '../../core/models/focus_model.dart';
 import '../../core/models/print_job_model.dart';
 import '../../core/models/task_model.dart';
@@ -17,17 +19,23 @@ import '../../core/p2p/device_identity.dart';
 import '../../core/p2p/sync_engine.dart';
 import '../../core/theme/theme.dart';
 import '../focus/focus_room_screen.dart';
-import '../fr/fr_service_screen.dart';
+import '../focus_room/course_focus_workspace_screen.dart';
+import '../focus_room/focus_room_models.dart';
+import '../focus_room/focus_room_service.dart';
+import '../uplite/uplite_screen.dart';
+import '../uplite/uplite_service.dart';
 import '../fr/widgets/p2p_sync_pill.dart';
 import '../linker/linker_bot_screen.dart';
 import '../mshare/mshare_screen.dart';
 import '../notak/notak_screen.dart';
 import '../printing/printcraft_screen.dart';
 import '../receipts/mreceipt_screen.dart';
+import '../timio/analytics/timio_analytics_service.dart';
 import '../timio/widgets/timio_mirror_strip.dart';
 import '../ulwazi/academic_tracker/academic_tracker_screen.dart';
 import '../ulwazi/ulwazi_screen.dart';
 import 'okum_detail_screen.dart';
+import 'widgets/dashboard_ulwazi_focus_view.dart';
 import 'widgets/top_brief_drawer.dart';
 
 enum OmnibarMode { task, list, note }
@@ -36,12 +44,14 @@ class OkumScreen extends StatefulWidget {
   final bool isAcademicMode;
   final void Function(int tabIndex)? onAcademicTabSelected;
   final ScrollController? scrollController;
+  final Duration autoSwitchToUlwaziAfter;
 
   const OkumScreen({
     super.key,
     this.isAcademicMode = false,
     this.onAcademicTabSelected,
     this.scrollController,
+    this.autoSwitchToUlwaziAfter = const Duration(minutes: 5),
   });
 
   static final ValueNotifier<String?> pendingTabRequest = ValueNotifier<String?>(null);
@@ -95,9 +105,16 @@ class _OkumScreenState extends State<OkumScreen> {
   late final PageController _servicesPageController;
   int _mobileServicesPage = 0;
   String _pulseTasksText = 'Tasks to be done';
-  String _pulseFrText = 'Debts & Debtors, who I owe & owed';
+  String _pulseFrText = 'Uplite · Your notes & study pulse';
   String _pulseQprintText = 'Qprint jobs';
   String _pulseShoppingText = 'Shopping lists in Okum';
+
+  // Landing Dashboard Notes <-> Ulwazi Focus switcher + 5-min auto-switch
+  bool _showUlwaziFocusView = false;
+  bool _userManuallySwitchedFeed = false;
+  Timer? _ulwaziAutoSwitchTimer;
+  List<FocusCourseBundle> _activeFocusBundles = const [];
+  bool _loadingUlwaziFocus = true;
 
   @override
   void initState() {
@@ -105,6 +122,15 @@ class _OkumScreenState extends State<OkumScreen> {
     _mobileServicesPage = widget.isAcademicMode ? 1 : 0;
     _servicesPageController = PageController(initialPage: _mobileServicesPage);
     _loadItems();
+    if (!widget.isAcademicMode) {
+      _loadActiveUlwaziFocus();
+      if (widget.autoSwitchToUlwaziAfter > Duration.zero) {
+        _ulwaziAutoSwitchTimer = Timer(
+          widget.autoSwitchToUlwaziAfter,
+          _onUlwaziAutoSwitchTimer,
+        );
+      }
+    }
     SyncEngine.instance.remoteChangeVersion.addListener(_onRemoteSync);
     OkumScreen.pendingTabRequest.addListener(_onPendingTabRequest);
     _omnibarController.addListener(_onOmnibarChanged);
@@ -118,9 +144,103 @@ class _OkumScreenState extends State<OkumScreen> {
     });
   }
 
+  Future<void> _loadActiveUlwaziFocus() async {
+    try {
+      final snap = await FocusRoomService.loadLobbySnapshot();
+      if (!mounted) return;
+      setState(() {
+        _activeFocusBundles = snap.bundles;
+        _loadingUlwaziFocus = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingUlwaziFocus = false);
+    }
+  }
+
+  void _onUlwaziAutoSwitchTimer() {
+    if (!mounted ||
+        _userManuallySwitchedFeed ||
+        _showUlwaziFocusView ||
+        widget.isAcademicMode) {
+      return;
+    }
+    // Don't hijack the screen if the user is actively typing or filtering lists/tasks
+    if (_activeTab != 'All' ||
+        _selectedTag != null ||
+        _searchQuery.trim().isNotEmpty ||
+        _omnibarFocusNode.hasFocus ||
+        _searchFocusNode.hasFocus) {
+      return;
+    }
+    setState(() {
+      _showUlwaziFocusView = true;
+    });
+  }
+
+  void _setDashboardFeedMode(bool showUlwazi) {
+    _ulwaziAutoSwitchTimer?.cancel();
+    setState(() {
+      _userManuallySwitchedFeed = true;
+      _showUlwaziFocusView = showUlwazi;
+    });
+  }
+
+  Future<void> _openUlwaziFocusBook(
+    DocumentModel doc,
+    CourseModel course,
+    List<CourseModel> activeCourses,
+  ) async {
+    await DatabaseHelper.instance.recordStudySession(doc);
+    TimioAnalyticsService.instance.logAppActivity(
+      tool: 'ulwazi',
+      action: 'dashboard_focus_open',
+      courseCode: course.code,
+      targetId: doc.id,
+      targetTitle: doc.title,
+    );
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => CourseFocusWorkspaceScreen(
+          initialCourse: course,
+          activeCourses: activeCourses,
+          initialDocument: doc,
+        ),
+      ),
+    );
+    if (mounted) {
+      _loadActiveUlwaziFocus();
+      _loadItems();
+    }
+  }
+
+  Future<void> _openUlwaziFocusCourse(
+    CourseModel course,
+    List<CourseModel> activeCourses,
+  ) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => CourseFocusWorkspaceScreen(
+          initialCourse: course,
+          activeCourses: activeCourses,
+        ),
+      ),
+    );
+    if (mounted) {
+      _loadActiveUlwaziFocus();
+      _loadItems();
+    }
+  }
+
   void _onRemoteSync() {
     if (mounted) {
       _loadItems();
+      if (!widget.isAcademicMode) {
+        _loadActiveUlwaziFocus();
+      }
     }
   }
 
@@ -128,8 +248,11 @@ class _OkumScreenState extends State<OkumScreen> {
     final target = OkumScreen.pendingTabRequest.value;
     if (target == null) return;
     OkumScreen.pendingTabRequest.value = null;
-    if (mounted && _activeTab != target) {
-      setState(() => _activeTab = target);
+    if (mounted && (_activeTab != target || _showUlwaziFocusView)) {
+      setState(() {
+        _activeTab = target;
+        _showUlwaziFocusView = false;
+      });
     }
   }
 
@@ -145,6 +268,7 @@ class _OkumScreenState extends State<OkumScreen> {
   @override
   void dispose() {
     _pulseTimer?.cancel();
+    _ulwaziAutoSwitchTimer?.cancel();
     _pulseIndexNotifier.dispose();
     SyncEngine.instance.remoteChangeVersion.removeListener(_onRemoteSync);
     OkumScreen.pendingTabRequest.removeListener(_onPendingTabRequest);
@@ -209,8 +333,14 @@ class _OkumScreenState extends State<OkumScreen> {
       final pendingTasks = allTasks.where((t) => !t.isCompleted && !t.isList).length;
       final tasksText = '$pendingTasks ${pendingTasks == 1 ? "task" : "tasks"} to be done';
 
-      // 2. Debts & Debtors
-      const frText = 'Debts & Debtors: Who I owe & who owes me';
+      // 2. Uplite Proactive Study Inbox
+      final unreadUplite = UpliteService.instance.unreadCount;
+      final latestUplite = UpliteService.instance.latestIncoming;
+      final frText = unreadUplite > 0
+          ? 'Uplite ($unreadUplite new): ${latestUplite?.title ?? "Check your study drop"}'
+          : (latestUplite != null
+              ? 'Uplite: ${latestUplite.title.isNotEmpty ? latestUplite.title : latestUplite.body}'
+              : 'Uplite: Random books, notes & 3-day graph');
 
       // 3. Qprint jobs today
       String qprintText = '0 jobs today, keep it up';
@@ -773,59 +903,54 @@ class _OkumScreenState extends State<OkumScreen> {
                       ),
                     ),
 
-                    // Section Title: "Recorded Notes & Tasks" with count
+                    // Section Header: Smooth Notes <-> Ulwazi Focus Switcher
                     SliverToBoxAdapter(
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 24, 20, 10),
-                        child: Row(
-                          children: [
-                            Text(
-                              _activeTab == 'All'
-                                  ? 'Recent Notes & Tasks'
-                                  : 'Filtered: $_activeTab',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.textSecondary,
-                                letterSpacing: -0.2,
-                              ),
-                            ),
-                            if (_selectedTag != null) ...[
-                              const SizedBox(width: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: AppColors.okumPurple.withValues(alpha: 0.15),
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      '#$_selectedTag',
-                                      style: const TextStyle(fontSize: 11, color: AppColors.okumPurple, fontWeight: FontWeight.bold),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    InkWell(
-                                      onTap: () => setState(() => _selectedTag = null),
-                                      child: const Icon(Icons.close, size: 12, color: AppColors.okumPurple),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                            const Spacer(),
-                            Text(
-                              'Sorted by modified date',
-                              style: TextStyle(fontSize: 11, color: AppColors.textMuted),
-                            ),
-                          ],
-                        ),
+                        padding: const EdgeInsets.fromLTRB(18, 22, 18, 12),
+                        child: _buildDashboardFeedHeader(),
                       ),
                     ),
 
-                    // The Stream: Recorded Notes scrolling down in order of date modified
-                    _buildRecordedNotesStream(),
+                    // Smoothly Animated Switcher: Recent Notes & Tasks <-> Mini Ulwazi Focus Bookshelf
+                    SliverToBoxAdapter(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 360),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        layoutBuilder: (currentChild, previousChildren) {
+                          return Stack(
+                            alignment: Alignment.topCenter,
+                            children: [
+                              ...previousChildren,
+                              ?currentChild,
+                            ],
+                          );
+                        },
+                        transitionBuilder: (child, animation) {
+                          final slide = Tween<Offset>(
+                            begin: const Offset(0, 0.025),
+                            end: Offset.zero,
+                          ).animate(animation);
+                          return FadeTransition(
+                            opacity: animation,
+                            child: SlideTransition(
+                              position: slide,
+                              child: child,
+                            ),
+                          );
+                        },
+                        child: _showUlwaziFocusView
+                            ? DashboardUlwaziFocusView(
+                                key: const ValueKey('dash_feed_ulwazi'),
+                                activeBundles: _activeFocusBundles,
+                                isLoading: _loadingUlwaziFocus,
+                                searchQuery: _searchQuery,
+                                onOpenBook: _openUlwaziFocusBook,
+                                onOpenCourse: _openUlwaziFocusCourse,
+                              )
+                            : _buildRecordedNotesBoxList(),
+                      ),
+                    ),
 
                     // Bottom padding
                     const SliverToBoxAdapter(
@@ -929,7 +1054,13 @@ class _OkumScreenState extends State<OkumScreen> {
                         Padding(
                           padding: const EdgeInsets.only(left: 4),
                           child: InkWell(
-                            onTap: () => setState(() => _activeTab = tab),
+                            onTap: () => setState(() {
+                              _activeTab = tab;
+                              if (tab != 'All' && _showUlwaziFocusView) {
+                                _showUlwaziFocusView = false;
+                                _userManuallySwitchedFeed = true;
+                              }
+                            }),
                             borderRadius: BorderRadius.circular(16),
                             child: AnimatedContainer(
                               duration: const Duration(milliseconds: 180),
@@ -978,12 +1109,12 @@ class _OkumScreenState extends State<OkumScreen> {
   // =================== 2. UNIFIED SERVICES DOCK (2-Row Desktop / Swipeable Mobile) ===================
   List<_ServiceItem> get _generalServiceItems => [
         _ServiceItem(
-          title: 'Debts & Debtors',
-          icon: Icons.account_balance_wallet_rounded,
-          color: AppColors.mint,
+          title: 'Uplite',
+          icon: Icons.bolt_rounded,
+          color: AppColors.emerald,
           onTap: () => Navigator.push(
             context,
-            MaterialPageRoute(builder: (_) => const FrServiceScreen()),
+            MaterialPageRoute(builder: (_) => const UpliteScreen()),
           ),
         ),
         _ServiceItem(
@@ -1047,7 +1178,7 @@ class _OkumScreenState extends State<OkumScreen> {
           onTap: () => AppNavigation.toFocusRoom(context),
         ),
         _ServiceItem(
-          title: 'Course Management',
+          title: 'All Courses',
           icon: Icons.school_rounded,
           color: AppColors.amber,
           onTap: () {
@@ -1347,12 +1478,12 @@ class _OkumScreenState extends State<OkumScreen> {
               };
               break;
             case 1:
-              icon = Icons.account_balance_wallet_rounded;
-              color = AppColors.mint;
+              icon = Icons.bolt_rounded;
+              color = AppColors.emerald;
               text = _pulseFrText;
               onTap = () => Navigator.push(
                 context,
-                MaterialPageRoute(builder: (_) => const FrServiceScreen()),
+                MaterialPageRoute(builder: (_) => const UpliteScreen()),
               );
               break;
             case 2:
@@ -1957,13 +2088,192 @@ class _OkumScreenState extends State<OkumScreen> {
     );
   }
 
+  Widget _buildDashboardFeedHeader() {
+    final totalActiveBooks = _activeFocusBundles.fold<int>(
+      0,
+      (sum, b) => sum + b.documents.length,
+    );
+
+    return Wrap(
+      spacing: 10,
+      runSpacing: 8,
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        // Sleek Segmented Pill Switcher: Notes <-> Ulwazi Focus + Focus Room Entry
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Container(
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: AppColors.surfaceElevated.withValues(alpha: 0.85),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildFeedSwitchPill(
+                  key: const Key('dashboard_switch_notes'),
+                  label: _activeTab == 'All' ? 'Notes' : 'Notes · $_activeTab',
+                  icon: Icons.notes_rounded,
+                  selected: !_showUlwaziFocusView,
+                  activeColor: AppColors.okumPurpleLight,
+                  onTap: () => _setDashboardFeedMode(false),
+                ),
+                const SizedBox(width: 3),
+                _buildFeedSwitchPill(
+                  key: const Key('dashboard_switch_ulwazi_focus'),
+                  label: 'Ulwazi Focus',
+                  badge: totalActiveBooks > 0 ? '$totalActiveBooks' : null,
+                  icon: Icons.auto_stories_rounded,
+                  selected: _showUlwaziFocusView,
+                  activeColor: AppColors.cyan,
+                  onTap: () => _setDashboardFeedMode(true),
+                ),
+                const SizedBox(width: 3),
+                _buildFeedSwitchPill(
+                  key: const Key('dashboard_switch_focus_room'),
+                  label: 'Focus Room',
+                  badge: _activeFocusBundles.isNotEmpty
+                      ? '${_activeFocusBundles.length}'
+                      : null,
+                  icon: Icons.spa_rounded,
+                  selected: false,
+                  activeColor: AppColors.mint,
+                  onTap: () => AppNavigation.toFocusRoom(context),
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        // Right-side active #tag badge or helpful contextual subtitle
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!_showUlwaziFocusView && _selectedTag != null) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: AppColors.okumPurple.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '#$_selectedTag',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.okumPurple,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    InkWell(
+                      onTap: () => setState(() => _selectedTag = null),
+                      child: const Icon(
+                        Icons.close,
+                        size: 12,
+                        color: AppColors.okumPurple,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Text(
+              _showUlwaziFocusView
+                  ? 'Active Focus Room courses (${_activeFocusBundles.length})'
+                  : 'Sorted by modified date',
+              style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFeedSwitchPill({
+    required Key key,
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required Color activeColor,
+    required VoidCallback onTap,
+    String? badge,
+  }) {
+    return InkWell(
+      key: key,
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(16),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? activeColor.withValues(alpha: 0.18)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: selected
+                ? activeColor.withValues(alpha: 0.50)
+                : Colors.transparent,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14,
+              color: selected ? activeColor : AppColors.textMuted,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                color: selected ? activeColor : AppColors.textSecondary,
+              ),
+            ),
+            if (badge != null) ...[
+              const SizedBox(width: 5),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: (selected ? activeColor : AppColors.textMuted)
+                      .withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  badge,
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w800,
+                    color: selected ? activeColor : AppColors.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   // =================== 5. RECORDED NOTES STREAM (Sorted by Date Modified) ===================
-  Widget _buildRecordedNotesStream() {
+  Widget _buildRecordedNotesBoxList() {
     if (_isLoading) {
-      return const SliverToBoxAdapter(
-        child: Padding(
-          padding: EdgeInsets.all(40.0),
-          child: Center(child: CircularProgressIndicator(color: AppColors.okumPurpleLight)),
+      return const Padding(
+        key: ValueKey('dash_feed_notes_loading'),
+        padding: EdgeInsets.all(40.0),
+        child: Center(
+          child: CircularProgressIndicator(color: AppColors.okumPurpleLight),
         ),
       );
     }
@@ -1971,63 +2281,71 @@ class _OkumScreenState extends State<OkumScreen> {
     final list = _filteredItems;
 
     if (list.isEmpty) {
-      return SliverToBoxAdapter(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-          child: FrostedGlass(
-            useBlur: false,
-            borderRadius: BorderRadius.circular(20),
-            padding: const EdgeInsets.all(36),
-            child: Column(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: AppColors.surfaceElevated,
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(Icons.auto_awesome, size: 30, color: AppColors.okumPurpleLight),
+      return Padding(
+        key: const ValueKey('dash_feed_notes_empty'),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        child: FrostedGlass(
+          useBlur: false,
+          borderRadius: BorderRadius.circular(20),
+          padding: const EdgeInsets.all(36),
+          child: Column(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: AppColors.surfaceElevated,
+                  shape: BoxShape.circle,
                 ),
-                const SizedBox(height: 12),
-                Text(
-                  'No notes recorded yet in this view',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
+                child: const Icon(
+                  Icons.auto_awesome,
+                  size: 30,
+                  color: AppColors.okumPurpleLight,
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  'Capture your next shopping list, task, or note above to begin your stream',
-                  style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'No notes recorded yet in this view',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  color: AppColors.textPrimary,
                 ),
-              ],
-            ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Capture your next shopping list, task, or note above to begin your stream',
+                style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+              ),
+            ],
           ),
         ),
       );
     }
 
-    return SliverPadding(
+    return Padding(
+      key: const ValueKey('dash_feed_notes_list'),
       padding: const EdgeInsets.symmetric(horizontal: 16),
-      sliver: SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, idx) {
-            final item = list[idx];
+      child: ListView.builder(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        itemCount: list.length,
+        itemBuilder: (context, idx) {
+          final item = list[idx];
 
-            Widget card;
-            if (item.isList) {
-              card = _buildListCard(item);
-            } else if (!item.isQuickNote) {
-              card = _buildTaskCard(item);
-            } else {
-              card = _buildNoteCard(item);
-            }
+          Widget card;
+          if (item.isList) {
+            card = _buildListCard(item);
+          } else if (!item.isQuickNote) {
+            card = _buildTaskCard(item);
+          } else {
+            card = _buildNoteCard(item);
+          }
 
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: card,
-            );
-          },
-          childCount: list.length,
-        ),
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: card,
+          );
+        },
       ),
     );
   }

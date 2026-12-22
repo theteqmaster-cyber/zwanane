@@ -6,9 +6,9 @@ import 'package:zwanane/core/p2p/catchup_service.dart';
 
 void main() {
   group('Catchup Pipeline & Version Verification Tests', () {
-    test('App version is updated to v1.1.4+16', () {
+    test('App version is updated to v1.1.4+18', () {
       expect(AppConstants.appVersion, '1.1.4');
-      expect(AppConstants.appBuildNumber, 16);
+      expect(AppConstants.appBuildNumber, 18);
       expect(AppConstants.catchupThresholdDays, 5);
     });
 

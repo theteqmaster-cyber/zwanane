@@ -273,43 +273,7 @@ class _FocusRoomHubScreenState extends State<FocusRoomHubScreen> {
                             // 5. Calm 3-Line Study & Focus Room Activity Graph
                             _buildFocusActivityGraphCard(isWide),
 
-                            // Quiet bottom return cue for hidden upstairs stage
-                            if (widget.onRaiseDashboard != null) ...[
-                              const SizedBox(height: 24),
-                              Center(
-                                child: InkWell(
-                                  onTap: widget.onRaiseDashboard,
-                                  borderRadius: BorderRadius.circular(14),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 8,
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.keyboard_arrow_up_rounded,
-                                          size: 16,
-                                          color: AppColors.textMuted,
-                                        ),
-                                        const SizedBox(width: 5),
-                                        Text(
-                                          'Scroll from bottom to raise Dashboard',
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w500,
-                                            color: AppColors.textMuted,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-
-                            const SizedBox(height: 52),
+                            const SizedBox(height: 44),
                           ],
                         ),
                       ),
@@ -386,11 +350,45 @@ class _FocusRoomHubScreenState extends State<FocusRoomHubScreen> {
             ],
           ),
         ),
-        if (!isWide)
+        if (isWide)
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: OutlinedButton.icon(
+              key: const Key('focus_room_return_dashboard_btn'),
+              onPressed: () {
+                if (widget.onRaiseDashboard != null) {
+                  widget.onRaiseDashboard!();
+                } else {
+                  AppNavigation.toHome(context);
+                }
+              },
+              style: OutlinedButton.styleFrom(
+                foregroundColor: AppColors.textPrimary,
+                side: BorderSide(color: AppColors.border),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(11),
+                ),
+              ),
+              icon: const Icon(Icons.arrow_back_rounded, size: 15),
+              label: const Text(
+                'Dashboard',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+          )
+        else
           IconButton(
-            tooltip: 'Switch to Okum Dashboard',
+            key: const Key('focus_room_return_dashboard_btn'),
+            tooltip: 'Return to Dashboard',
             icon: Icon(Icons.dashboard_outlined, size: 20, color: AppColors.textSecondary),
-            onPressed: () => AppNavigation.toHome(context),
+            onPressed: () {
+              if (widget.onRaiseDashboard != null) {
+                widget.onRaiseDashboard!();
+              } else {
+                AppNavigation.toHome(context);
+              }
+            },
           ),
         IconButton(
           tooltip: isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode',

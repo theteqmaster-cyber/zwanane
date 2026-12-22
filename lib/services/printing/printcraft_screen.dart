@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:uuid/uuid.dart';
 
 import '../../core/constants/constants.dart';
 import '../../core/database/database_helper.dart';
@@ -12,8 +11,20 @@ import '../../core/p2p/device_identity.dart';
 import '../../core/p2p/sync_engine.dart';
 import '../../core/theme/theme.dart';
 import '../fr/widgets/p2p_sync_pill.dart';
-import 'widgets/print_clients_tab.dart';
+import 'widgets/qprint_analytics_view.dart';
+import 'widgets/qprint_cashbox_view.dart';
+import 'widgets/qprint_clients_studio_view.dart';
+import 'widgets/qprint_studio_modals.dart';
 
+enum _QprintStudioTab { counter, clients, cashbox, analytics }
+
+enum _JobLedgerFilter { all, active, debts, quotesLost, completed }
+
+/// Qprint Studio — 0% Clean-Canvas Redesign.
+/// - Serene 4-Pillar Studio Header (`Counter` · `Clients` · `Cashbox` · `Analytics`)
+/// - Desktop 2-Column Print Desk Cockpit (sticky POS Counter + Pulse left, calm Job Ledger right)
+/// - Modern Studio Modals (New/Edit Job, 4-Step Lifecycle Inspector, Studio Receipt, 2s Outage/Inquiry)
+/// - 1-Tap `$5` Ink/Paper Restock Deck & Editorial 2-Column Analytics Bento Grid.
 class PrintCraftScreen extends StatefulWidget {
   const PrintCraftScreen({super.key});
 
@@ -22,42 +33,88 @@ class PrintCraftScreen extends StatefulWidget {
 }
 
 class _PrintCraftScreenState extends State<PrintCraftScreen> {
+  static const String _prefBwReady = 'qprint_bw_ready_v1';
+  static const String _prefColourReady = 'qprint_colour_ready_v1';
+  static const String _prefPaperReady = 'qprint_paper_ready_v1';
+  static const String _prefRateMigrated15 = 'qprint_rate_default_15_v1';
+
   List<PrintJob> _jobs = [];
   List<PrintClient> _clients = [];
   List<PrintResource> _resources = [];
   List<PrintWithdrawal> _withdrawals = [];
   bool _isLoading = true;
-  int _activeFilter = 0; // 0: All, 1: Active, 2: Debts, 3: Completed, 4: Inventory, 5: Analytics, 6: Clients
-  double _exchangeRate = 18.0; // 1 USD = 18 ZAR default
+
+  _QprintStudioTab _activeTab = _QprintStudioTab.counter;
+  _JobLedgerFilter _ledgerFilter = _JobLedgerFilter.all;
+  double _exchangeRate = PrintJob.defaultExchangeRateZarPerUsd;
+
+  bool _bwReady = true;
+  bool _colourReady = true;
+  bool _paperReady = true;
+
+  PrintServiceType _counterService = PrintServiceType.blackPrint;
+  int _counterQty = 1;
+  final TextEditingController _counterCustomPriceCtrl = TextEditingController();
+  final TextEditingController _jobSearchCtrl = TextEditingController();
+  String _jobSearchQuery = '';
 
   @override
   void initState() {
     super.initState();
     SyncEngine.instance.remoteChangeVersion.addListener(_onExternalSync);
-    _loadExchangeRate();
+    _loadPrefs();
     _loadData(seedClients: true);
   }
 
   @override
   void dispose() {
     SyncEngine.instance.remoteChangeVersion.removeListener(_onExternalSync);
+    _counterCustomPriceCtrl.dispose();
+    _jobSearchCtrl.dispose();
     super.dispose();
   }
 
-  void _onExternalSync() {
-    _loadData();
-  }
+  void _onExternalSync() => _loadData();
 
-  Future<void> _loadExchangeRate() async {
+  Future<void> _loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
-    final rate = prefs.getDouble(AppConstants.prefPrintExchangeRate) ?? 18.0;
-    if (mounted) setState(() => _exchangeRate = rate);
+    double? saved = prefs.getDouble(AppConstants.prefPrintExchangeRate);
+    final migrated = prefs.getBool(_prefRateMigrated15) ?? false;
+    if (!migrated && (saved == null || saved == 18.0)) {
+      saved = PrintJob.defaultExchangeRateZarPerUsd;
+      await prefs.setDouble(AppConstants.prefPrintExchangeRate, saved);
+      await prefs.setBool(_prefRateMigrated15, true);
+    }
+    if (mounted) {
+      setState(() {
+        _exchangeRate = saved ?? PrintJob.defaultExchangeRateZarPerUsd;
+        _bwReady = prefs.getBool(_prefBwReady) ?? true;
+        _colourReady = prefs.getBool(_prefColourReady) ?? true;
+        _paperReady = prefs.getBool(_prefPaperReady) ?? true;
+      });
+    }
   }
 
   Future<void> _saveExchangeRate(double newRate) async {
+    final safe = newRate > 0 ? newRate : PrintJob.defaultExchangeRateZarPerUsd;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble(AppConstants.prefPrintExchangeRate, newRate);
-    if (mounted) setState(() => _exchangeRate = newRate);
+    await prefs.setDouble(AppConstants.prefPrintExchangeRate, safe);
+    await prefs.setBool(_prefRateMigrated15, true);
+    if (mounted) setState(() => _exchangeRate = safe);
+  }
+
+  Future<void> _toggleShopAvailability(String which, bool val) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = which == 'bw'
+        ? _prefBwReady
+        : (which == 'colour' ? _prefColourReady : _prefPaperReady);
+    await prefs.setBool(key, val);
+    if (!mounted) return;
+    setState(() {
+      if (which == 'bw') _bwReady = val;
+      if (which == 'colour') _colourReady = val;
+      if (which == 'paper') _paperReady = val;
+    });
   }
 
   Future<void> _loadData({bool seedClients = false}) async {
@@ -66,1219 +123,1013 @@ class _PrintCraftScreenState extends State<PrintCraftScreen> {
         DeviceIdentity.instance.deviceId,
       );
     }
-    final jobs = await DatabaseHelper.instance.getAllPrintJobs();
-    final clients = await DatabaseHelper.instance.getAllPrintClients();
-    final resources = await DatabaseHelper.instance.getAllPrintResources();
-    final withdrawals = await DatabaseHelper.instance.getAllPrintWithdrawals();
+    final results = await Future.wait([
+      DatabaseHelper.instance.getAllPrintJobs(),
+      DatabaseHelper.instance.getAllPrintClients(),
+      DatabaseHelper.instance.getAllPrintResources(),
+      DatabaseHelper.instance.getAllPrintWithdrawals(),
+    ]);
     if (mounted) {
       setState(() {
-        _jobs = jobs;
-        _clients = clients;
-        _resources = resources;
-        _withdrawals = withdrawals;
+        _jobs = results[0] as List<PrintJob>;
+        _clients = results[1] as List<PrintClient>;
+        _resources = results[2] as List<PrintResource>;
+        _withdrawals = results[3] as List<PrintWithdrawal>;
         _isLoading = false;
       });
     }
   }
 
-  String _formatDualCurrency(double zar) {
-    final usd = zar / (_exchangeRate > 0 ? _exchangeRate : 18.0);
-    return 'R ${zar.toStringAsFixed(2)} (~\$${usd.toStringAsFixed(2)})';
+  double get _counterUnitPrice {
+    if (_counterService == PrintServiceType.custom) {
+      return double.tryParse(_counterCustomPriceCtrl.text.trim()) ?? 0.0;
+    }
+    return _counterService.defaultPriceZar;
   }
 
-  List<PrintJob> get _filteredJobs {
-    switch (_activeFilter) {
-      case 1: // Active Queue
-        return _jobs.where((j) => j.status != PrintJobStatus.completed && j.status != PrintJobStatus.cancelled).toList();
-      case 2: // Unpaid Debts
-        return _jobs.where((j) => !j.isFullyPaid && j.status != PrintJobStatus.cancelled).toList();
-      case 3: // Completed
-        return _jobs.where((j) => j.status == PrintJobStatus.completed).toList();
-      case 0:
-      default:
-        return _jobs;
+  double get _counterTotalZar => _counterQty * _counterUnitPrice;
+
+  List<PrintJob> get _filteredLedgerJobs {
+    Iterable<PrintJob> list;
+    switch (_ledgerFilter) {
+      case _JobLedgerFilter.active:
+        list = _jobs.where(
+          (j) => j.status == PrintJobStatus.printing || j.status == PrintJobStatus.collection,
+        );
+        break;
+      case _JobLedgerFilter.debts:
+        list = _jobs.where(
+          (j) =>
+              !j.isFullyPaid &&
+              j.status != PrintJobStatus.cancelled &&
+              j.status != PrintJobStatus.inquiry,
+        );
+        break;
+      case _JobLedgerFilter.quotesLost:
+        list = _jobs.where(
+          (j) => j.status == PrintJobStatus.inquiry || j.status == PrintJobStatus.cancelled,
+        );
+        break;
+      case _JobLedgerFilter.completed:
+        list = _jobs.where((j) => j.status == PrintJobStatus.completed);
+        break;
+      case _JobLedgerFilter.all:
+        list = _jobs;
+        break;
     }
+
+    final q = _jobSearchQuery.trim().toLowerCase();
+    if (q.isNotEmpty) {
+      list = list.where((j) {
+        final hay = '${j.clientName} ${j.clientPhone ?? ""} ${j.notes ?? ""} '
+                '${j.lostReason ?? ""} ${j.serviceType.label} ${j.status.label}'
+            .toLowerCase();
+        return hay.contains(q);
+      });
+    }
+    return list.toList();
+  }
+
+  Future<void> _openNewJob({
+    PrintJob? existing,
+    String? clientName,
+    String? clientPhone,
+    PrintServiceType? service,
+    int? qty,
+    double? unitPrice,
+  }) async {
+    final saved = await showQprintJobModal(
+      context,
+      clients: _clients,
+      allJobs: _jobs,
+      exchangeRate: _exchangeRate,
+      existingJob: existing,
+      initialClientName: clientName,
+      initialClientPhone: clientPhone,
+      initialService: service,
+      initialQuantity: qty,
+      initialUnitPrice: unitPrice,
+    );
+    if (saved == true) {
+      setState(() => _counterQty = 1);
+      await _loadData();
+    }
+  }
+
+  Future<void> _openJobInspector(PrintJob job) async {
+    await showQprintJobInspectorModal(
+      context,
+      job: job,
+      exchangeRate: _exchangeRate,
+      onSaveJob: (updated) async {
+        await DatabaseHelper.instance.upsertPrintJob(
+          updated,
+          DeviceIdentity.instance.deviceId,
+        );
+        SyncEngine.instance.triggerQuickSync();
+        await _loadData();
+      },
+      onDeleteJob: () async {
+        await DatabaseHelper.instance.softDeletePrintJob(
+          job.id,
+          DeviceIdentity.instance.deviceId,
+        );
+        SyncEngine.instance.triggerQuickSync();
+        await _loadData();
+      },
+      onEditJob: () => _openNewJob(existing: job),
+      onShowReceipt: () => showQprintDigitalReceiptModal(
+        context,
+        job: job,
+        exchangeRate: _exchangeRate,
+      ),
+    );
+  }
+
+  Future<void> _quickSettleJob(PrintJob job) async {
+    final updated = job.copyWith(
+      amountPaid: job.totalPrice,
+      paymentStatus: PrintPaymentStatus.paid,
+      status: job.status == PrintJobStatus.inquiry ? PrintJobStatus.completed : job.status,
+      updatedAt: DateTime.now(),
+    );
+    await DatabaseHelper.instance.upsertPrintJob(updated, DeviceIdentity.instance.deviceId);
+    SyncEngine.instance.triggerQuickSync();
+    await _loadData();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('✓ Settled R${job.balance.toStringAsFixed(0)} for ${job.clientName}'),
+          backgroundColor: AppColors.emerald,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  Future<void> _showExchangeRateModal() async {
+    final ctrl = TextEditingController(text: _exchangeRate.toStringAsFixed(0));
+    await showQprintStudioModal<void>(
+      context,
+      maxWidth: 380,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(22, 18, 22, 22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.currency_exchange_rounded, size: 19, color: AppColors.amber),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text('Exchange Rate (ZAR / USD)', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+                ),
+                IconButton(icon: const Icon(Icons.close_rounded), onPressed: () => Navigator.pop(ctx)),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Qprint standard shop rate is \$1 = R15.',
+              style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: ctrl,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: InputDecoration(
+                labelText: '1 USD = ? ZAR',
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(13)),
+              ),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              height: 42,
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.amber,
+                  foregroundColor: Colors.black,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                onPressed: () {
+                  final r = double.tryParse(ctrl.text.trim()) ?? 15.0;
+                  _saveExchangeRate(r);
+                  Navigator.pop(ctx);
+                },
+                child: const Text('Update Rate', style: TextStyle(fontWeight: FontWeight.w800)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    double totalRevenueZar = 0;
-    double totalUnpaidZar = 0;
-    int pendingCount = 0;
-    double totalWithdrawalsZar = 0;
-
-    for (final w in _withdrawals) {
-      totalWithdrawalsZar += w.amount;
-    }
-
-    for (final j in _jobs) {
-      if (j.status != PrintJobStatus.cancelled) {
-        totalRevenueZar += j.totalPrice;
-        if (!j.isFullyPaid) {
-          totalUnpaidZar += j.balance;
-        }
-        if (j.status != PrintJobStatus.completed) {
-          pendingCount++;
-        }
-      }
-    }
-
-    final compactRateLabel = _exchangeRate == _exchangeRate.roundToDouble()
+    final isWide = MediaQuery.of(context).size.width >= 900;
+    final compactRate = _exchangeRate == _exchangeRate.roundToDouble()
         ? _exchangeRate.toStringAsFixed(0)
         : _exchangeRate.toStringAsFixed(1);
 
-    final uniqueClientCount = {
-      ..._clients.map((c) => c.normalizedKey),
-      ..._jobs
-          .where((j) => j.status != PrintJobStatus.cancelled)
-          .map((j) => PrintClient.normalizeKey(j.clientName)),
-    }.length;
-
     return Scaffold(
       backgroundColor: AppColors.background,
-      appBar: AppBar(
-        title: Text(
-          'Qprint Management',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-        ),
-        leadingWidth: 90,
-        leading: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              icon: Icon(Icons.home_rounded, size: 20, color: AppColors.textPrimary),
-              tooltip: 'Home Dashboard',
-              onPressed: () => AppNavigation.toHome(context),
+      body: Column(
+        children: [
+          // ── SERENE 4-PILLAR STUDIO HEADER ──
+          Container(
+            color: AppColors.surface,
+            padding: EdgeInsets.only(
+              top: MediaQuery.of(context).padding.top + 8,
+              left: 12,
+              right: 12,
+              bottom: 10,
             ),
-            if (Navigator.canPop(context))
-              IconButton(
-                icon: Icon(Icons.arrow_back_rounded, size: 20, color: AppColors.textPrimary),
-                tooltip: 'Back',
-                onPressed: () => Navigator.pop(context),
-              ),
-          ],
-        ),
-        actions: [
-          // Compact Exchange Rate Pill Button (icon + number only)
-          Tooltip(
-            message: 'Exchange Rate: \$1 = R${_exchangeRate.toStringAsFixed(1)} — tap to edit',
-            child: InkWell(
-              onTap: _showExchangeRateDialog,
-              borderRadius: BorderRadius.circular(10),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                margin: const EdgeInsets.symmetric(vertical: 10),
-                decoration: BoxDecoration(
-                  color: AppColors.amber.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: AppColors.amber.withValues(alpha: 0.3)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+            child: Column(
+              children: [
+                Row(
                   children: [
-                    const Icon(Icons.attach_money_rounded, size: 14, color: AppColors.amber),
-                    Text(
-                      compactRateLabel,
-                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppColors.amber),
+                    IconButton(
+                      icon: Icon(Icons.home_rounded, size: 19, color: AppColors.textPrimary),
+                      tooltip: 'Home Dashboard',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                      onPressed: () => AppNavigation.toHome(context),
                     ),
+                    if (Navigator.canPop(context))
+                      IconButton(
+                        icon: Icon(Icons.arrow_back_rounded, size: 19, color: AppColors.textPrimary),
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    const SizedBox(width: 2),
+                    Container(
+                      padding: const EdgeInsets.all(6.5),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [AppColors.amber, Color(0xFFF97316)],
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Icon(Icons.print_rounded, size: 16, color: Colors.black),
+                    ),
+                    const SizedBox(width: 7),
+                    if (isWide) ...[
+                      Text(
+                        'Qprint',
+                        style: TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: -0.4,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                      const Spacer(),
+                      _buildStudioPillNav(),
+                      const Spacer(),
+                    ] else
+                      Expanded(
+                        child: Text(
+                          'Qprint',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: -0.3,
+                            color: AppColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                    // Exchange Rate Pill
+                    InkWell(
+                      onTap: _showExchangeRateModal,
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        padding: EdgeInsets.symmetric(horizontal: isWide ? 9 : 7, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: AppColors.amber.withValues(alpha: 0.13),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: AppColors.amber.withValues(alpha: 0.35)),
+                        ),
+                        child: Text(
+                          isWide ? '\$1=R$compactRate' : 'R$compactRate',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.amber,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    if (isWide)
+                      ElevatedButton.icon(
+                        onPressed: () => _openNewJob(),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.emerald,
+                          foregroundColor: Colors.black,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+                        ),
+                        icon: const Icon(Icons.add_rounded, size: 17),
+                        label: const Text(
+                          'New Job',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                        ),
+                      )
+                    else
+                      ElevatedButton(
+                        onPressed: () => _openNewJob(),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.emerald,
+                          foregroundColor: Colors.black,
+                          elevation: 0,
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.add_rounded, size: 15),
+                            SizedBox(width: 2),
+                            Text('Job', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                          ],
+                        ),
+                      ),
+                    const SizedBox(width: 6),
+                    const P2PSyncPill(),
                   ],
                 ),
-              ),
+                if (!isWide) ...[
+                  const SizedBox(height: 10),
+                  _buildStudioPillNav(compactMobile: true),
+                ],
+              ],
             ),
           ),
-          const SizedBox(width: 4),
-          IconButton(
-            icon: Icon(Icons.add_rounded, size: 22, color: AppColors.textPrimary),
-            tooltip: 'New Print Job',
-            onPressed: () => _showAddJobSheet(context),
-          ),
-          const P2PSyncPill(),
-          const SizedBox(width: 8),
-        ],
-      ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
-          : RefreshIndicator(
-              onRefresh: _loadData,
-              child: ListView(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                children: [
-                  // KPI Cards
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _buildKpiCard(
-                          title: 'Total Sales',
-                          primaryValue: 'R ${totalRevenueZar.toStringAsFixed(0)}',
-                          secondaryValue: totalWithdrawalsZar > 0
-                              ? 'Net: R ${(totalRevenueZar - totalWithdrawalsZar).toStringAsFixed(0)}'
-                              : '~\$${(totalRevenueZar / (_exchangeRate > 0 ? _exchangeRate : 18.0)).toStringAsFixed(1)}',
-                          icon: Icons.point_of_sale_rounded,
-                          accentColor: AppColors.amber,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _buildKpiCard(
-                          title: 'Client Debts',
-                          primaryValue: 'R ${totalUnpaidZar.toStringAsFixed(0)}',
-                          secondaryValue: '~\$${(totalUnpaidZar / _exchangeRate).toStringAsFixed(1)}',
-                          icon: Icons.balance_rounded,
-                          accentColor: AppColors.rose,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _buildKpiCard(
-                          title: 'Active Queue',
-                          primaryValue: '$pendingCount Jobs',
-                          secondaryValue: 'In progress',
-                          icon: Icons.precision_manufacturing_rounded,
-                          accentColor: AppColors.cyan,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
+          Divider(height: 1, color: AppColors.border.withValues(alpha: 0.7)),
 
-                  // Segmented Filter Tabs
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        _buildFilterChip(0, 'All Jobs (${_jobs.length})', Icons.receipt_long_rounded),
-                        _buildFilterChip(1, 'Active ($pendingCount)', Icons.hourglass_top_rounded),
-                        _buildFilterChip(2, 'Unpaid Debts', Icons.warning_amber_rounded),
-                        _buildFilterChip(3, 'Completed', Icons.task_alt_rounded),
-                        _buildFilterChip(6, 'Clients ($uniqueClientCount)', Icons.people_alt_rounded),
-                        _buildFilterChip(4, 'Inventory', Icons.inventory_2_rounded),
-                        _buildFilterChip(5, 'Analytics', Icons.insights_rounded),
-                      ],
+          // ── SMOOTH ANIMATED STUDIO STAGE ──
+          Expanded(
+            child: _isLoading
+                ? const Center(child: CircularProgressIndicator())
+                : AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, anim) => FadeTransition(
+                      opacity: anim,
+                      child: SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(0, 0.015),
+                          end: Offset.zero,
+                        ).animate(anim),
+                        child: child,
+                      ),
+                    ),
+                    child: KeyedSubtree(
+                      key: ValueKey(_activeTab),
+                      child: _buildActiveStage(),
                     ),
                   ),
-                  const SizedBox(height: 14),
-
-                  // Tab Content: Clients, Analytics, Inventory, or Jobs
-                  if (_activeFilter == 6)
-                    PrintClientsTab(
-                      clients: _clients,
-                      jobs: _jobs,
-                      exchangeRate: _exchangeRate,
-                      onDataChanged: _loadData,
-                      onNewJobForClient: (name, phone) => _showAddJobSheet(
-                        context,
-                        initialClientName: name,
-                        initialClientPhone: phone,
-                      ),
-                      getServiceColor: _getServiceColor,
-                    )
-                  else if (_activeFilter == 5)
-                    _buildAnalyticsSection()
-                  else if (_activeFilter == 4)
-                    _buildInventorySection()
-                  else if (_filteredJobs.isEmpty)
-                    _buildEmptyState()
-                  else
-                    ..._filteredJobs.map((job) => _buildJobCard(job)),
-                  const SizedBox(height: 40),
-                ],
-              ),
-            ),
-    );
-  }
-
-  Widget _buildKpiCard({
-    required String title,
-    required String primaryValue,
-    required String secondaryValue,
-    required IconData icon,
-    required Color accentColor,
-  }) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppColors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(icon, size: 16, color: accentColor),
-              const Spacer(),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Text(
-            primaryValue,
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            secondaryValue,
-            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: accentColor),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            title,
-            style: TextStyle(fontSize: 10, color: AppColors.textMuted),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildFilterChip(int index, String label, IconData icon) {
-    final isSelected = _activeFilter == index;
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
-      child: InkWell(
-        onTap: () => setState(() => _activeFilter = index),
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+  Widget _buildStudioPillNav({bool compactMobile = false}) {
+    const tabs = [
+      (tab: _QprintStudioTab.counter, label: 'Counter', icon: Icons.point_of_sale_rounded),
+      (tab: _QprintStudioTab.clients, label: 'Clients', icon: Icons.people_alt_rounded),
+      (tab: _QprintStudioTab.cashbox, label: 'Cashbox', icon: Icons.inventory_2_rounded),
+      (tab: _QprintStudioTab.analytics, label: 'Analytics', icon: Icons.insights_rounded),
+    ];
+
+    Widget buildTabItem(({_QprintStudioTab tab, String label, IconData icon}) item) {
+      final sel = _activeTab == item.tab;
+      final pill = InkWell(
+        onTap: () => setState(() => _activeTab = item.tab),
+        borderRadius: BorderRadius.circular(10),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: EdgeInsets.symmetric(
+            horizontal: compactMobile ? 6 : 13,
+            vertical: 7,
+          ),
           decoration: BoxDecoration(
-            color: isSelected ? AppColors.amber.withValues(alpha: 0.15) : AppColors.surface,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: isSelected ? AppColors.amber : AppColors.border,
-            ),
+            color: sel ? AppColors.surface : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            boxShadow: sel
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.07),
+                      blurRadius: 8,
+                      offset: const Offset(0, 2),
+                    ),
+                  ]
+                : null,
           ),
           child: Row(
-            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: compactMobile ? MainAxisSize.max : MainAxisSize.min,
             children: [
               Icon(
-                icon,
-                size: 14,
-                color: isSelected ? AppColors.amber : AppColors.textSecondary,
+                item.icon,
+                size: compactMobile ? 13.5 : 14.5,
+                color: sel ? AppColors.amber : AppColors.textMuted,
               ),
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                  color: isSelected ? AppColors.amber : AppColors.textPrimary,
+              SizedBox(width: compactMobile ? 4 : 6),
+              Flexible(
+                child: Text(
+                  item.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compactMobile ? 11 : 12,
+                    fontWeight: sel ? FontWeight.w800 : FontWeight.w600,
+                    color: sel ? AppColors.textPrimary : AppColors.textSecondary,
+                  ),
                 ),
               ),
             ],
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _buildJobCard(PrintJob job) {
-    final isDebt = !job.isFullyPaid;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: isDebt ? AppColors.rose.withValues(alpha: 0.3) : AppColors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  job.clientName,
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-                ),
-              ),
-              _buildStatusBadge(job.status),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              Text(
-                job.serviceType.label,
-                style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
-              ),
-              Text(' • ', style: TextStyle(color: AppColors.textMuted)),
-              Text(
-                '${job.quantity} copies',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-              ),
-              if (job.clientPhone != null && job.clientPhone!.isNotEmpty) ...[
-                Text(' • ', style: TextStyle(color: AppColors.textMuted)),
-                Text(
-                  job.clientPhone!,
-                  style: TextStyle(fontSize: 11, color: AppColors.textMuted),
-                ),
-              ],
-            ],
-          ),
-          Divider(height: 16, color: AppColors.border),
-          Row(
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Total Price', style: TextStyle(fontSize: 10, color: AppColors.textMuted)),
-                  Text(
-                    _formatDualCurrency(job.totalPrice),
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-                  ),
-                ],
-              ),
-              const Spacer(),
-              if (isDebt)
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    const Text('Balance Due', style: TextStyle(fontSize: 10, color: AppColors.rose)),
-                    Text(
-                      'R ${job.balance.toStringAsFixed(2)}',
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.rose),
-                    ),
-                  ],
-                )
-              else
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: AppColors.emerald.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.check_circle_rounded, size: 12, color: AppColors.emerald),
-                      SizedBox(width: 4),
-                      Text(
-                        'Paid',
-                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.emerald),
-                      ),
-                    ],
-                  ),
-                ),
-              const SizedBox(width: 8),
-              PopupMenuButton<String>(
-                icon: Icon(Icons.more_vert_rounded, size: 18, color: AppColors.textSecondary),
-                onSelected: (action) => _handleJobAction(job, action),
-                itemBuilder: (ctx) => [
-                  if (job.status != PrintJobStatus.completed)
-                    const PopupMenuItem(value: 'mark_completed', child: Text('Mark as Completed')),
-                  if (job.status != PrintJobStatus.collection)
-                    const PopupMenuItem(value: 'mark_collection', child: Text('Ready for Collection')),
-                  if (!job.isFullyPaid)
-                    const PopupMenuItem(value: 'record_payment', child: Text('Record Payment')),
-                  const PopupMenuItem(value: 'delete', child: Text('Delete Job', style: TextStyle(color: AppColors.rose))),
-                ],
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildStatusBadge(PrintJobStatus status) {
-    Color color;
-    IconData icon;
-    switch (status) {
-      case PrintJobStatus.inquiry:
-        color = AppColors.textMuted;
-        icon = Icons.help_outline_rounded;
-        break;
-      case PrintJobStatus.printing:
-        color = AppColors.cyan;
-        icon = Icons.print_rounded;
-        break;
-      case PrintJobStatus.collection:
-        color = AppColors.amber;
-        icon = Icons.inventory_rounded;
-        break;
-      case PrintJobStatus.completed:
-        color = AppColors.emerald;
-        icon = Icons.check_circle_rounded;
-        break;
-      case PrintJobStatus.cancelled:
-        color = AppColors.rose;
-        icon = Icons.cancel_rounded;
-        break;
+      );
+      return compactMobile ? Expanded(child: pill) : pill;
     }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+
+    final bar = Container(
+      width: compactMobile ? double.infinity : null,
+      padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(8),
+        color: AppColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: AppColors.border.withValues(alpha: 0.7)),
       ),
       child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 12, color: color),
-          const SizedBox(width: 4),
-          Text(
-            status.label,
-            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: color),
+        mainAxisSize: compactMobile ? MainAxisSize.max : MainAxisSize.min,
+        children: tabs.map(buildTabItem).toList(),
+      ),
+    );
+
+    if (compactMobile) return bar;
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: bar,
+    );
+  }
+
+  Widget _buildActiveStage() {
+    switch (_activeTab) {
+      case _QprintStudioTab.counter:
+        return _buildCounterCockpit();
+      case _QprintStudioTab.clients:
+        return QprintClientsStudioView(
+          clients: _clients,
+          jobs: _jobs,
+          exchangeRate: _exchangeRate,
+          onNewJobForClient: (name, phone) => _openNewJob(
+            clientName: name,
+            clientPhone: phone,
           ),
-        ],
+          onInspectJob: _openJobInspector,
+        );
+      case _QprintStudioTab.cashbox:
+        return QprintCashboxView(
+          resources: _resources,
+          withdrawals: _withdrawals,
+          exchangeRate: _exchangeRate,
+          bwReady: _bwReady,
+          colourReady: _colourReady,
+          paperReady: _paperReady,
+          onToggleAvailability: _toggleShopAvailability,
+          onDataChanged: _loadData,
+        );
+      case _QprintStudioTab.analytics:
+        return QprintAnalyticsView(
+          jobs: _jobs,
+          resources: _resources,
+          withdrawals: _withdrawals,
+          exchangeRate: _exchangeRate,
+          getServiceColor: QprintStyle.serviceColor,
+          onClientTap: (clientName) {
+            setState(() {
+              _activeTab = _QprintStudioTab.counter;
+              _ledgerFilter = _JobLedgerFilter.all;
+              _jobSearchCtrl.text = clientName;
+              _jobSearchQuery = clientName;
+            });
+          },
+        );
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  PILLAR 1: DESKTOP 2-COLUMN PRINT DESK COCKPIT (`Counter`)
+  // ═══════════════════════════════════════════════════════════════════════════
+  Widget _buildCounterCockpit() {
+    double salesZar = 0;
+    double collectedZar = 0;
+    double debtZar = 0;
+    int activeCount = 0;
+    int returnOriginals = 0;
+    int quotesLostCount = 0;
+
+    final supplyZar = _resources.fold<double>(0, (s, r) => s + r.totalCost);
+    final withdrawnZar = _withdrawals.fold<double>(0, (s, w) => s + w.amount);
+
+    for (final j in _jobs) {
+      if (j.status == PrintJobStatus.cancelled || j.status == PrintJobStatus.inquiry) {
+        quotesLostCount++;
+        continue;
+      }
+      salesZar += j.totalPrice;
+      collectedZar += j.amountPaid;
+      if (!j.isFullyPaid) debtZar += j.balance;
+      if (j.status != PrintJobStatus.completed) activeCount++;
+      if (j.needsOriginalReturn) returnOriginals++;
+    }
+    final netCashZar = collectedZar - supplyZar - withdrawnZar;
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1320),
+        child: LayoutBuilder(
+          builder: (ctx, box) {
+            final isDesktop = box.maxWidth >= 920;
+
+            final leftDock = _buildLeftPosDock(
+              netCashZar: netCashZar,
+              salesZar: salesZar,
+              debtZar: debtZar,
+              activeCount: activeCount,
+              returnOriginals: returnOriginals,
+            );
+            final rightLedger = _buildRightJobLedger(
+              activeCount: activeCount,
+              quotesLostCount: quotesLostCount,
+              shrinkWrap: !isDesktop,
+            );
+
+            if (isDesktop) {
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 376,
+                      child: SingleChildScrollView(child: leftDock),
+                    ),
+                    const SizedBox(width: 18),
+                    Expanded(child: rightLedger),
+                  ],
+                ),
+              );
+            }
+
+            return RefreshIndicator(
+              onRefresh: _loadData,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
+                child: Column(
+                  children: [
+                    leftDock,
+                    const SizedBox(height: 16),
+                    rightLedger,
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
       ),
     );
   }
 
-  Widget _buildInventorySection() {
+  Widget _buildLeftPosDock({
+    required double netCashZar,
+    required double salesZar,
+    required double debtZar,
+    required int activeCount,
+    required int returnOriginals,
+  }) {
+    final safeRate = _exchangeRate > 0 ? _exchangeRate : 15.0;
+    final quoteZar = _counterTotalZar;
+    final quoteUsd = quoteZar / safeRate;
+    final serviceBlocked =
+        (_counterService == PrintServiceType.colourPrint && !_colourReady) || !_paperReady;
+
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Paper & Ink Supplies',
-              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-            ),
-            IconButton(
-              icon: const Icon(Icons.add_rounded, size: 20, color: AppColors.amber),
-              tooltip: 'Add Supply Purchase',
-              onPressed: _showAddResourceDialog,
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        if (_resources.isEmpty)
-          Padding(
-            padding: EdgeInsets.symmetric(vertical: 20),
-            child: Center(
-              child: Text(
-                'No supply purchases recorded yet.',
-                style: TextStyle(fontSize: 12, color: AppColors.textMuted),
+        // 1. Unified Executive Cash Pulse Card
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: QprintStyle.studioCard(
+            context,
+            accentBorder: AppColors.emerald.withValues(alpha: 0.3),
+            elevated: true,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'NET CASH PROFIT',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.8,
+                        color: AppColors.textMuted,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  if (returnOriginals > 0)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: AppColors.amber.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        '⚠ $returnOriginals orig.',
+                        style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: AppColors.amber),
+                      ),
+                    )
+                  else
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: AppColors.emerald.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        '$activeCount in queue',
+                        style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: AppColors.emerald),
+                      ),
+                    ),
+                ],
               ),
-            ),
-          )
-        else
-          ..._resources.map((res) => Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.all(12),
+              const SizedBox(height: 6),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Text(
+                    'R ${netCashZar.toStringAsFixed(0)}',
+                    style: TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: -0.6,
+                      color: netCashZar >= 0 ? AppColors.emerald : AppColors.rose,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '\$${(netCashZar / safeRate).toStringAsFixed(2)} USD',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: AppColors.textSecondary),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: _pulseMiniStat('Total Sales', 'R ${salesZar.toStringAsFixed(0)}', AppColors.textPrimary),
+                  ),
+                  Container(width: 1, height: 26, color: AppColors.border),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => setState(() => _ledgerFilter = _JobLedgerFilter.debts),
+                      child: _pulseMiniStat(
+                        'Client Debts',
+                        'R ${debtZar.toStringAsFixed(0)}',
+                        debtZar > 0 ? AppColors.rose : AppColors.emerald,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 2. Tactile Quick Counter Card
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: QprintStyle.studioCard(
+            context,
+            accentBorder: serviceBlocked ? AppColors.rose.withValues(alpha: 0.45) : null,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.calculate_rounded, size: 16, color: AppColors.amber),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Quick Counter',
+                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: AppColors.textPrimary),
+                        ),
+                      ],
+                    ),
+                    Wrap(
+                      spacing: 5,
+                      runSpacing: 4,
+                      children: [
+                        _miniStatusDot('B&W', _bwReady, () => _toggleShopAvailability('bw', !_bwReady)),
+                        _miniStatusDot('Col', _colourReady, () => _toggleShopAvailability('colour', !_colourReady)),
+                        _miniStatusDot('Pap', _paperReady, () => _toggleShopAvailability('paper', !_paperReady)),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // Compact Live Quote Well
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                 decoration: BoxDecoration(
-                  color: AppColors.surface,
+                  color: AppColors.surfaceElevated.withValues(alpha: 0.75),
                   borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: AppColors.border),
+                  border: Border.all(color: AppColors.border.withValues(alpha: 0.6)),
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.inventory_2_rounded, size: 18, color: AppColors.amber),
-                    const SizedBox(width: 10),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            res.resourceType.label,
-                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
+                            _counterService.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
                           ),
                           Text(
-                            '${res.quantity} units • ${DateFormat.yMMMd().format(res.purchasedAt)}',
+                            '$_counterQty × R${_counterUnitPrice.toStringAsFixed(0)}',
                             style: TextStyle(fontSize: 11, color: AppColors.textMuted),
                           ),
                         ],
                       ),
                     ),
-                    Text(
-                      'R ${res.totalCost.toStringAsFixed(2)}',
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 160),
+                      transitionBuilder: (child, anim) => ScaleTransition(
+                        scale: Tween<double>(begin: 0.92, end: 1.0).animate(anim),
+                        child: FadeTransition(opacity: anim, child: child),
+                      ),
+                      child: Column(
+                        key: ValueKey('${quoteZar.toStringAsFixed(1)}_${_counterService.index}'),
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            'R ${quoteZar.toStringAsFixed(0)}',
+                            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: AppColors.amber),
+                          ),
+                          Text(
+                            '\$${quoteUsd.toStringAsFixed(2)} USD',
+                            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: AppColors.textSecondary),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
                 ),
-              )),
-      ],
-    );
-  }
-
-  Widget _buildEmptyState() {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 40),
-      alignment: Alignment.center,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.print_disabled_rounded, size: 36, color: AppColors.textMuted),
-          SizedBox(height: 10),
-          Text(
-            'No print jobs in this category.',
-            style: TextStyle(fontSize: 13, color: AppColors.textMuted),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _handleJobAction(PrintJob job, String action) async {
-    final devId = DeviceIdentity.instance.deviceId;
-    if (action == 'mark_completed') {
-      final updated = job.copyWith(
-        status: PrintJobStatus.completed,
-        updatedAt: DateTime.now(),
-      );
-      await DatabaseHelper.instance.upsertPrintJob(updated, devId);
-      SyncEngine.instance.triggerQuickSync();
-      _loadData();
-    } else if (action == 'mark_collection') {
-      final updated = job.copyWith(
-        status: PrintJobStatus.collection,
-        updatedAt: DateTime.now(),
-      );
-      await DatabaseHelper.instance.upsertPrintJob(updated, devId);
-      SyncEngine.instance.triggerQuickSync();
-      _loadData();
-    } else if (action == 'record_payment') {
-      _showRecordPaymentDialog(job);
-    } else if (action == 'delete') {
-      await DatabaseHelper.instance.softDeletePrintJob(job.id, devId);
-      SyncEngine.instance.triggerQuickSync();
-      _loadData();
-    }
-  }
-
-  void _showRecordPaymentDialog(PrintJob job) {
-    final controller = TextEditingController(text: job.balance.toStringAsFixed(2));
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Record Payment', style: TextStyle(fontSize: 16)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Client: ${job.clientName}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 4),
-            Text('Current Balance: R ${job.balance.toStringAsFixed(2)}', style: const TextStyle(fontSize: 12, color: AppColors.rose)),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(labelText: 'Amount Paid (ZAR)'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            onPressed: () async {
-              final paid = double.tryParse(controller.text) ?? 0.0;
-              final newPaid = job.amountPaid + paid;
-              final newPaymentStatus = newPaid >= job.totalPrice ? PrintPaymentStatus.paid : PrintPaymentStatus.partiallyPaid;
-              final updated = job.copyWith(
-                amountPaid: newPaid,
-                paymentStatus: newPaymentStatus,
-                updatedAt: DateTime.now(),
-              );
-              await DatabaseHelper.instance.upsertPrintJob(updated, DeviceIdentity.instance.deviceId);
-              SyncEngine.instance.triggerQuickSync();
-              if (!ctx.mounted) return;
-              Navigator.pop(ctx);
-              _loadData();
-            },
-            child: const Text('Save Payment'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showExchangeRateDialog() {
-    final controller = TextEditingController(text: _exchangeRate.toString());
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Exchange Rate (ZAR/USD)', style: TextStyle(fontSize: 16)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('Enter how many South African Rands equal 1 US Dollar:', style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
-            const SizedBox(height: 10),
-            TextField(
-              controller: controller,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(labelText: '1 USD = ? ZAR'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            onPressed: () {
-              final rate = double.tryParse(controller.text) ?? 18.0;
-              _saveExchangeRate(rate);
-              Navigator.pop(ctx);
-            },
-            child: const Text('Save Rate'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showAddResourceDialog() {
-    PrintResourceType selectedType = PrintResourceType.paper;
-    final qtyController = TextEditingController(text: '1');
-    final costController = TextEditingController(text: '75.00');
-
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Add Supply Purchase', style: TextStyle(fontSize: 16)),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButtonFormField<PrintResourceType>(
-                initialValue: selectedType,
-                decoration: const InputDecoration(labelText: 'Supply Type'),
-                items: PrintResourceType.values.map((t) => DropdownMenuItem(value: t, child: Text(t.label))).toList(),
-                onChanged: (val) {
-                  if (val != null) {
-                    setDialogState(() {
-                      selectedType = val;
-                      costController.text = val.defaultCostZar.toStringAsFixed(2);
-                    });
-                  }
-                },
               ),
+              const SizedBox(height: 12),
+
+              // 2×3 Visual Service Tile Grid
+              GridView.count(
+                crossAxisCount: 3,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 7,
+                crossAxisSpacing: 7,
+                childAspectRatio: 1.75,
+                children: PrintServiceType.values.map((st) {
+                  final sel = _counterService == st;
+                  final col = QprintStyle.serviceColor(st);
+                  return InkWell(
+                    onTap: () => setState(() => _counterService = st),
+                    borderRadius: BorderRadius.circular(11),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: sel ? col.withValues(alpha: 0.16) : AppColors.surfaceElevated.withValues(alpha: 0.5),
+                        borderRadius: BorderRadius.circular(11),
+                        border: Border.all(
+                          color: sel ? col : AppColors.border.withValues(alpha: 0.65),
+                          width: sel ? 1.4 : 1,
+                        ),
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(QprintStyle.serviceIcon(st), size: 14, color: sel ? col : AppColors.textMuted),
+                          const SizedBox(height: 2),
+                          Text(
+                            st.shortLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: sel ? FontWeight.w800 : FontWeight.w600,
+                              color: sel ? AppColors.textPrimary : AppColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+              if (_counterService == PrintServiceType.custom) ...[
+                const SizedBox(height: 9),
+                TextField(
+                  controller: _counterCustomPriceCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  onChanged: (_) => setState(() {}),
+                  style: TextStyle(fontSize: 12.5, color: AppColors.textPrimary),
+                  decoration: InputDecoration(
+                    labelText: 'Officer Quote per Unit (ZAR)',
+                    isDense: true,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(11)),
+                  ),
+                ),
+              ],
               const SizedBox(height: 10),
-              TextField(
-                controller: qtyController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Quantity'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: costController,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(labelText: 'Unit Cost (ZAR)'),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-            ElevatedButton(
-              onPressed: () async {
-                final qty = int.tryParse(qtyController.text) ?? 1;
-                final unitCost = double.tryParse(costController.text) ?? 0.0;
-                const uuid = Uuid();
-                final resource = PrintResource(
-                  id: uuid.v4(),
-                  resourceType: selectedType,
-                  quantity: qty,
-                  unitCost: unitCost,
-                  totalCost: qty * unitCost,
-                  purchasedAt: DateTime.now(),
-                  createdAt: DateTime.now(),
-                  updatedAt: DateTime.now(),
-                );
-                await DatabaseHelper.instance.upsertPrintResource(resource, DeviceIdentity.instance.deviceId);
-                SyncEngine.instance.triggerQuickSync();
-                if (!ctx.mounted) return;
-                Navigator.pop(ctx);
-                _loadData();
-              },
-              child: const Text('Save'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 
-  void _showAddJobSheet(
-    BuildContext context, {
-    String? initialClientName,
-    String? initialClientPhone,
-  }) {
-    final clientNameController =
-        TextEditingController(text: initialClientName ?? '');
-    final clientPhoneController =
-        TextEditingController(text: initialClientPhone ?? '');
-    final qtyController = TextEditingController(text: '1');
-    PrintServiceType selectedService = PrintServiceType.blackPrint;
-    final unitPriceController = TextEditingController(text: '2.00');
-    final amountPaidController = TextEditingController(text: '0.00');
-    final notesController = TextEditingController();
-
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: AppColors.surface,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          final qty = int.tryParse(qtyController.text) ?? 1;
-          final unitPrice = double.tryParse(unitPriceController.text) ?? 0.0;
-          final totalPrice = qty * unitPrice;
-
-          return Padding(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
-              left: 16,
-              right: 16,
-              top: 16,
-            ),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
+              // Quantity Stepper Row
+              Row(
                 children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('New Print Job', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-                      IconButton(icon: const Icon(Icons.close_rounded, size: 20), onPressed: () => Navigator.pop(ctx)),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: clientNameController,
-                    decoration: const InputDecoration(labelText: 'Client Name *', hintText: 'e.g. Tinashe NUST'),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: clientPhoneController,
-                    decoration: const InputDecoration(labelText: 'Client Phone / WhatsApp', hintText: '+263 ...'),
-                  ),
-                  const SizedBox(height: 10),
-                  DropdownButtonFormField<PrintServiceType>(
-                    initialValue: selectedService,
-                    decoration: const InputDecoration(labelText: 'Service Type'),
-                    items: PrintServiceType.values.map((s) => DropdownMenuItem(value: s, child: Text(s.label))).toList(),
-                    onChanged: (val) {
-                      if (val != null) {
-                        setSheetState(() {
-                          selectedService = val;
-                          unitPriceController.text = val.defaultPriceZar.toStringAsFixed(2);
-                        });
-                      }
-                    },
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: qtyController,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: 'Copies / Items'),
-                          onChanged: (_) => setSheetState(() {}),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: unitPriceController,
-                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                          decoration: const InputDecoration(labelText: 'Unit Price (ZAR)'),
-                          onChanged: (_) => setSheetState(() {}),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
                   Container(
-                    padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: AppColors.surfaceElevated,
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(color: AppColors.border),
                     ),
                     child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Text('Total Price:', style: TextStyle(fontWeight: FontWeight.w600)),
-                        Text(
-                          _formatDualCurrency(totalPrice),
-                          style: const TextStyle(fontWeight: FontWeight.w700, color: AppColors.amber),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.remove_rounded, size: 16),
+                          onPressed: _counterQty > 1 ? () => setState(() => _counterQty--) : null,
+                        ),
+                        SizedBox(
+                          width: 30,
+                          child: Text(
+                            '$_counterQty',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: AppColors.textPrimary),
+                          ),
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.add_rounded, size: 16),
+                          onPressed: () => setState(() => _counterQty++),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: amountPaidController,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    decoration: const InputDecoration(labelText: 'Amount Paid Now (ZAR)'),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: notesController,
-                    decoration: const InputDecoration(labelText: 'Notes / Details (Optional)'),
-                  ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton(
-                      onPressed: () async {
-                        final name = clientNameController.text.trim();
-                        if (name.isEmpty) return;
-                        final amountPaid = double.tryParse(amountPaidController.text) ?? 0.0;
-                        const uuid = Uuid();
-                        final newJob = PrintJob(
-                          id: uuid.v4(),
-                          clientName: name,
-                          clientPhone: clientPhoneController.text.trim().isNotEmpty ? clientPhoneController.text.trim() : null,
-                          serviceType: selectedService,
-                          quantity: qty,
-                          pricePerUnit: unitPrice,
-                          totalPrice: totalPrice,
-                          status: PrintJobStatus.printing,
-                          paymentStatus: amountPaid >= totalPrice
-                              ? PrintPaymentStatus.paid
-                              : (amountPaid > 0 ? PrintPaymentStatus.partiallyPaid : PrintPaymentStatus.unpaid),
-                          amountPaid: amountPaid,
-                          notes: notesController.text.trim().isNotEmpty ? notesController.text.trim() : null,
-                          createdAt: DateTime.now(),
-                          updatedAt: DateTime.now(),
-                        );
-                        await DatabaseHelper.instance.upsertPrintJob(newJob, DeviceIdentity.instance.deviceId);
-                        SyncEngine.instance.triggerQuickSync();
-                        if (!ctx.mounted) return;
-                        Navigator.pop(ctx);
-                        _loadData();
-                      },
-                      child: const Text('Create & Queue Job'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  // =================== CUSTOMER & SERVICE ANALYTICS ===================
-  Widget _buildAnalyticsSection() {
-    final activeJobs = _jobs.where((j) => j.status != PrintJobStatus.cancelled).toList();
-    if (activeJobs.isEmpty) {
-      return Container(
-        padding: const EdgeInsets.all(28),
-        alignment: Alignment.center,
-        child: Text('No print jobs logged yet for analytics.', style: TextStyle(color: AppColors.textMuted)),
-      );
-    }
-
-    // 1. Group by client
-    final Map<String, _ClientStat> clientStats = {};
-    for (final j in activeJobs) {
-      final name = j.clientName.trim().isEmpty ? 'Walk-in Client' : j.clientName.trim();
-      final key = name.toLowerCase();
-      if (!clientStats.containsKey(key)) {
-        clientStats[key] = _ClientStat(name: name, phone: j.clientPhone);
-      }
-      final stat = clientStats[key]!;
-      stat.jobCount += 1;
-      stat.totalSpent += j.totalPrice;
-      stat.totalPaid += j.amountPaid;
-      if (!j.isFullyPaid) {
-        stat.totalDebt += j.balance;
-      }
-      if (j.createdAt.isAfter(stat.lastVisit)) {
-        stat.lastVisit = j.createdAt;
-      }
-    }
-
-    final sortedClients = clientStats.values.toList()
-      ..sort((a, b) => b.totalSpent.compareTo(a.totalSpent));
-    final repeatClientsCount = sortedClients.where((c) => c.jobCount > 1).length;
-
-    // 2. Service Breakdown
-    final Map<PrintServiceType, _ServiceStat> serviceStats = {
-      for (final type in PrintServiceType.values)
-        type: _ServiceStat(type: type),
-    };
-
-    double totalRevenueAllServices = 0;
-    int totalPagesOrUnits = 0;
-
-    for (final j in activeJobs) {
-      final stat = serviceStats[j.serviceType]!;
-      stat.jobCount += 1;
-      stat.totalRevenue += j.totalPrice;
-      stat.totalQuantity += j.quantity;
-      totalRevenueAllServices += j.totalPrice;
-      totalPagesOrUnits += j.quantity;
-    }
-
-    final sortedServices = serviceStats.values.where((s) => s.jobCount > 0).toList()
-      ..sort((a, b) => b.totalRevenue.compareTo(a.totalRevenue));
-
-    final totalClientsCount = sortedClients.length;
-    final avgOrderVal = totalRevenueAllServices / (activeJobs.isEmpty ? 1 : activeJobs.length);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Analytics KPI Summary
-        Row(
-          children: [
-            Expanded(
-              child: _buildAnalyticsMetricCard(
-                label: 'Unique Clients',
-                value: '$totalClientsCount',
-                sublabel: '$repeatClientsCount repeat (${totalClientsCount > 0 ? ((repeatClientsCount / totalClientsCount) * 100).toStringAsFixed(0) : 0}%)',
-                icon: Icons.people_alt_rounded,
-                color: AppColors.cyan,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _buildAnalyticsMetricCard(
-                label: 'Total Units/Pages',
-                value: '$totalPagesOrUnits',
-                sublabel: '${activeJobs.length} total orders',
-                icon: Icons.layers_rounded,
-                color: AppColors.mint,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _buildAnalyticsMetricCard(
-                label: 'Avg Job Value',
-                value: 'R ${avgOrderVal.toStringAsFixed(1)}',
-                sublabel: 'per order ticket',
-                icon: Icons.trending_up_rounded,
-                color: AppColors.amber,
-              ),
-            ),
-          ],
-        ),
-
-        const SizedBox(height: 20),
-
-        // Section: Service Distribution
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.border),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.pie_chart_rounded, size: 16, color: AppColors.amber),
-                      SizedBox(width: 8),
-                      Text(
-                        'Service Distribution & Revenue',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    '${sortedServices.length} active service types',
-                    style: TextStyle(fontSize: 11, color: AppColors.textMuted),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-
-              // Visual Segmented Proportional Bar
-              if (totalRevenueAllServices > 0)
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: SizedBox(
-                    height: 10,
+                  const SizedBox(width: 6),
+                  Expanded(
                     child: Row(
-                      children: sortedServices.map((svc) {
-                        final flex = ((svc.totalRevenue / totalRevenueAllServices) * 1000).toInt().clamp(1, 1000);
-                        return Expanded(
-                          flex: flex,
-                          child: Container(color: _getServiceColor(svc.type)),
-                        );
-                      }).toList(),
+                      children: [
+                        Expanded(child: _qtyPill('+5', () => setState(() => _counterQty += 5))),
+                        const SizedBox(width: 5),
+                        Expanded(child: _qtyPill('+10', () => setState(() => _counterQty += 10))),
+                        const SizedBox(width: 5),
+                        Expanded(child: _qtyPill('Reset', () => setState(() => _counterQty = 1))),
+                      ],
                     ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+
+              // 3-Path Shop Workflow Launchers
+              SizedBox(
+                width: double.infinity,
+                height: 43,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.emerald,
+                    foregroundColor: Colors.black,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+                  ),
+                  onPressed: () => _openNewJob(
+                    service: _counterService,
+                    qty: _counterQty,
+                    unitPrice: _counterUnitPrice,
+                  ),
+                  icon: const Icon(Icons.print_rounded, size: 17),
+                  label: Text(
+                    'Start Print Job · R${quoteZar.toStringAsFixed(0)} →',
+                    style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
                   ),
                 ),
-
-              const SizedBox(height: 16),
-
-              // Service items list
-              ...sortedServices.map((svc) {
-                final pct = totalRevenueAllServices > 0
-                    ? (svc.totalRevenue / totalRevenueAllServices) * 100
-                    : 0.0;
-                final svcColor = _getServiceColor(svc.type);
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 10,
-                        height: 10,
-                        decoration: BoxDecoration(
-                          color: svcColor,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              svc.type.label,
-                              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-                            ),
-                            Text(
-                              '${svc.jobCount} orders • ${svc.totalQuantity} units',
-                              style: TextStyle(fontSize: 11, color: AppColors.textMuted),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            'R ${svc.totalRevenue.toStringAsFixed(2)}',
-                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
-                          ),
-                          Text(
-                            '${pct.toStringAsFixed(1)}% of sales',
-                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: svcColor),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                );
-              }),
-            ],
-          ),
-        ),
-
-        const SizedBox(height: 20),
-
-        // Section: Client Analytics & Leaderboard
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.border),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+              ),
+              const SizedBox(height: 8),
               Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Row(
-                    children: [
-                      Icon(Icons.leaderboard_rounded, size: 16, color: AppColors.cyan),
-                      SizedBox(width: 8),
-                      Text(
-                        'Client Leaderboard & Debts',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.cyan,
+                        side: BorderSide(color: AppColors.cyan.withValues(alpha: 0.4)),
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                       ),
-                    ],
+                      onPressed: () async {
+                        final saved = await showQprintQuickOutcomeModal(
+                          context,
+                          isUnavailable: false,
+                          service: _counterService,
+                          quantity: _counterQty,
+                          unitPrice: _counterUnitPrice,
+                          exchangeRate: _exchangeRate,
+                          colourReady: _colourReady,
+                          paperReady: _paperReady,
+                        );
+                        if (saved == true) {
+                          setState(() => _counterQty = 1);
+                          await _loadData();
+                        }
+                      },
+                      icon: const Icon(Icons.help_outline_rounded, size: 15),
+                      label: const Text('Inquiry', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                    ),
                   ),
-                  Text(
-                    'Ranked by total spend',
-                    style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.rose,
+                        backgroundColor: serviceBlocked ? AppColors.rose.withValues(alpha: 0.1) : null,
+                        side: BorderSide(
+                          color: AppColors.rose.withValues(alpha: serviceBlocked ? 0.7 : 0.4),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      onPressed: () async {
+                        final saved = await showQprintQuickOutcomeModal(
+                          context,
+                          isUnavailable: true,
+                          service: _counterService,
+                          quantity: _counterQty,
+                          unitPrice: _counterUnitPrice,
+                          exchangeRate: _exchangeRate,
+                          colourReady: _colourReady,
+                          paperReady: _paperReady,
+                        );
+                        if (saved == true) {
+                          setState(() => _counterQty = 1);
+                          await _loadData();
+                        }
+                      },
+                      icon: const Icon(Icons.block_rounded, size: 15),
+                      label: const Text('Unavailable', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                    ),
                   ),
                 ],
               ),
-              const SizedBox(height: 14),
-
-              ...List.generate(sortedClients.length, (idx) {
-                final client = sortedClients[idx];
-                final isTop3 = idx < 3;
-                final badgeColor = idx == 0
-                    ? const Color(0xFFFFD700)
-                    : idx == 1
-                        ? const Color(0xFFC0C0C0)
-                        : idx == 2
-                            ? const Color(0xFFCD7F32)
-                            : AppColors.textMuted;
-
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: AppColors.surfaceElevated.withValues(alpha: 0.5),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: isTop3 ? badgeColor.withValues(alpha: 0.3) : AppColors.borderSubtle,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 24,
-                        height: 24,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: badgeColor.withValues(alpha: 0.15),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Text(
-                          '#${idx + 1}',
-                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: badgeColor),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              client.name,
-                              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.textPrimary),
-                            ),
-                            const SizedBox(height: 2),
-                            Row(
-                              children: [
-                                Text(
-                                  '${client.jobCount} ${client.jobCount == 1 ? "visit" : "visits"}',
-                                  style: const TextStyle(fontSize: 11, color: AppColors.cyan, fontWeight: FontWeight.w500),
-                                ),
-                                if (client.phone != null && client.phone!.isNotEmpty) ...[
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    '• ${client.phone}',
-                                    style: TextStyle(fontSize: 11, color: AppColors.textMuted),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            'R ${client.totalSpent.toStringAsFixed(2)}',
-                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
-                          ),
-                          if (client.totalDebt > 0)
-                            Text(
-                              'Debt: R ${client.totalDebt.toStringAsFixed(2)}',
-                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.rose),
-                            )
-                          else
-                            const Text(
-                              'Cleared',
-                              style: TextStyle(fontSize: 11, color: AppColors.mint, fontWeight: FontWeight.w500),
-                            ),
-                        ],
-                      ),
-                    ],
-                  ),
-                );
-              }),
             ],
           ),
         ),
@@ -1286,84 +1137,338 @@ class _PrintCraftScreenState extends State<PrintCraftScreen> {
     );
   }
 
-  Widget _buildAnalyticsMetricCard({
-    required String label,
-    required String value,
-    required String sublabel,
-    required IconData icon,
-    required Color color,
-  }) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AppColors.border),
+  Widget _pulseMiniStat(String label, String val, Color color) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: TextStyle(fontSize: 10, color: AppColors.textMuted)),
+        const SizedBox(height: 2),
+        Text(val, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: color)),
+      ],
+    );
+  }
+
+  Widget _miniStatusDot(String label, bool ok, VoidCallback onTap) {
+    final c = ok ? AppColors.emerald : AppColors.rose;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        decoration: BoxDecoration(
+          color: c.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: c.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(width: 6, height: 6, decoration: BoxDecoration(color: c, shape: BoxShape.circle)),
+            const SizedBox(width: 4),
+            Text(label, style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: c)),
+          ],
+        ),
       ),
+    );
+  }
+
+  Widget _qtyPill(String label, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(9),
+      child: Container(
+        height: 36,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: AppColors.surfaceElevated,
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(color: AppColors.border),
+        ),
+        child: Text(label, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.textSecondary)),
+      ),
+    );
+  }
+
+  // ── RIGHT COLUMN: CALM JOB LEDGER STREAM ──
+  Widget _buildRightJobLedger({
+    required int activeCount,
+    required int quotesLostCount,
+    required bool shrinkWrap,
+  }) {
+    final visible = _filteredLedgerJobs;
+
+    final header = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Icon(icon, size: 16, color: color),
-              const Spacer(),
-            ],
+          TextField(
+            controller: _jobSearchCtrl,
+            onChanged: (v) => setState(() => _jobSearchQuery = v),
+            style: TextStyle(fontSize: 13, color: AppColors.textPrimary),
+            decoration: InputDecoration(
+              hintText: 'Search client, phone, or work description...',
+              prefixIcon: Icon(Icons.search_rounded, size: 18, color: AppColors.textMuted),
+              suffixIcon: _jobSearchQuery.isNotEmpty
+                  ? IconButton(
+                      icon: Icon(Icons.clear_rounded, size: 16, color: AppColors.textMuted),
+                      onPressed: () {
+                        _jobSearchCtrl.clear();
+                        setState(() => _jobSearchQuery = '');
+                      },
+                    )
+                  : null,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              border: OutlineInputBorder(borderRadius: BorderRadius.circular(13)),
+            ),
           ),
-          const SizedBox(height: 8),
-          Text(
-            value,
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: AppColors.textPrimary),
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _ledgerFilterPill(_JobLedgerFilter.all, 'All (${_jobs.length})'),
+                _ledgerFilterPill(_JobLedgerFilter.active, 'Active ($activeCount)'),
+                _ledgerFilterPill(_JobLedgerFilter.debts, 'Debts'),
+                _ledgerFilterPill(_JobLedgerFilter.quotesLost, 'Quotes & Lost ($quotesLostCount)'),
+                _ledgerFilterPill(_JobLedgerFilter.completed, 'Completed'),
+              ],
+            ),
           ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textSecondary),
-          ),
-          Text(
-            sublabel,
-            style: TextStyle(fontSize: 10, color: AppColors.textMuted),
-          ),
+        ],
+      ),
+    );
+
+    final listContent = visible.isEmpty
+        ? Padding(
+            padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.print_disabled_rounded, size: 36, color: AppColors.textMuted),
+                const SizedBox(height: 10),
+                Text(
+                  _jobSearchQuery.isNotEmpty
+                      ? 'No print jobs matched "$_jobSearchQuery".'
+                      : 'No print jobs in this filter yet.',
+                  style: TextStyle(fontSize: 13, color: AppColors.textMuted),
+                ),
+              ],
+            ),
+          )
+        : ListView.separated(
+            shrinkWrap: shrinkWrap,
+            physics: shrinkWrap ? const NeverScrollableScrollPhysics() : null,
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+            itemCount: visible.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 6),
+            itemBuilder: (_, idx) => _buildStudioJobRow(visible[idx]),
+          );
+
+    return Container(
+      decoration: QprintStyle.studioCard(context),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: shrinkWrap ? MainAxisSize.min : MainAxisSize.max,
+        children: [
+          header,
+          Divider(height: 1, color: AppColors.border.withValues(alpha: 0.7)),
+          if (shrinkWrap) listContent else Expanded(child: listContent),
         ],
       ),
     );
   }
 
-  Color _getServiceColor(PrintServiceType type) {
-    switch (type) {
-      case PrintServiceType.blackPrint:
-        return const Color(0xFF64748B);
-      case PrintServiceType.colourPrint:
-        return AppColors.cyan;
-      case PrintServiceType.typing:
-        return AppColors.mint;
-      case PrintServiceType.cvWriting:
-        return AppColors.okumPurple;
-      case PrintServiceType.picture:
-        return AppColors.amber;
-      case PrintServiceType.custom:
-        return AppColors.rose;
-    }
+  Widget _ledgerFilterPill(_JobLedgerFilter f, String label) {
+    final sel = _ledgerFilter == f;
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: InkWell(
+        onTap: () => setState(() => _ledgerFilter = f),
+        borderRadius: BorderRadius.circular(10),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          decoration: BoxDecoration(
+            color: sel ? AppColors.amber.withValues(alpha: 0.16) : AppColors.surfaceElevated.withValues(alpha: 0.65),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: sel ? AppColors.amber : AppColors.border.withValues(alpha: 0.65)),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: sel ? FontWeight.w800 : FontWeight.w600,
+              color: sel ? AppColors.amber : AppColors.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStudioJobRow(PrintJob job) {
+    final sCol = QprintStyle.serviceColor(job.serviceType);
+    final stCol = QprintStyle.statusColor(job.status);
+    final isDebt = !job.isFullyPaid &&
+        job.status != PrintJobStatus.cancelled &&
+        job.status != PrintJobStatus.inquiry;
+    final safeRate = _exchangeRate > 0 ? _exchangeRate : 15.0;
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => _openJobInspector(job),
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+          decoration: BoxDecoration(
+            color: AppColors.surfaceElevated.withValues(alpha: 0.35),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: job.needsOriginalReturn
+                  ? AppColors.amber.withValues(alpha: 0.55)
+                  : (isDebt
+                      ? AppColors.rose.withValues(alpha: 0.35)
+                      : AppColors.border.withValues(alpha: 0.5)),
+            ),
+          ),
+          child: Row(
+            children: [
+              // Left: Service Icon Avatar
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: sCol.withValues(alpha: 0.13),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(QprintStyle.serviceIcon(job.serviceType), size: 19, color: sCol),
+              ),
+              const SizedBox(width: 12),
+
+              // Middle: Client + Description + Meta
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      job.clientName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: AppColors.textPrimary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      job.notes != null && job.notes!.trim().isNotEmpty
+                          ? job.notes!.trim()
+                          : (job.isUnavailableLoss
+                              ? 'Lost: ${job.lostReason}'
+                              : '${job.serviceType.label} × ${job.quantity}'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 3,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: stCol.withValues(alpha: 0.13),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            job.status == PrintJobStatus.collection
+                                ? 'Ready'
+                                : (job.status == PrintJobStatus.inquiry ? 'Inquiry' : job.status.label.split(' ').first),
+                            style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: stCol),
+                          ),
+                        ),
+                        Text(
+                          '${job.serviceType.shortLabel} × ${job.quantity} · ${DateFormat('d MMM, HH:mm').format(job.createdAt)}',
+                          style: TextStyle(fontSize: 10.5, color: AppColors.textMuted),
+                        ),
+                        if (job.needsOriginalReturn)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: AppColors.amber.withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: const Text(
+                              'Return Original',
+                              style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: AppColors.amber),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+
+              // Right: Dual Price + 1-Tap Quick Actions
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    'R ${job.totalPrice.toStringAsFixed(2)}',
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w900, color: AppColors.textPrimary),
+                  ),
+                  Text(
+                    '\$${(job.totalPrice / safeRate).toStringAsFixed(2)}',
+                    style: TextStyle(fontSize: 10, color: AppColors.textMuted),
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (isDebt)
+                        InkWell(
+                          onTap: () => _quickSettleJob(job),
+                          borderRadius: BorderRadius.circular(7),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: AppColors.rose.withValues(alpha: 0.13),
+                              borderRadius: BorderRadius.circular(7),
+                            ),
+                            child: Text(
+                              'Settle R${job.balance.toStringAsFixed(0)}',
+                              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: AppColors.rose),
+                            ),
+                          ),
+                        )
+                      else if (job.status != PrintJobStatus.cancelled && job.status != PrintJobStatus.inquiry)
+                        const Text(
+                          'Paid ✓',
+                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: AppColors.emerald),
+                        ),
+                      const SizedBox(width: 4),
+                      InkWell(
+                        onTap: () => showQprintDigitalReceiptModal(
+                          context,
+                          job: job,
+                          exchangeRate: _exchangeRate,
+                        ),
+                        borderRadius: BorderRadius.circular(7),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(Icons.receipt_long_rounded, size: 16, color: AppColors.amber),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
-
-class _ClientStat {
-  final String name;
-  final String? phone;
-  int jobCount = 0;
-  double totalSpent = 0;
-  double totalPaid = 0;
-  double totalDebt = 0;
-  DateTime lastVisit = DateTime.fromMillisecondsSinceEpoch(0);
-
-  _ClientStat({required this.name, this.phone});
-}
-
-class _ServiceStat {
-  final PrintServiceType type;
-  int jobCount = 0;
-  double totalRevenue = 0;
-  int totalQuantity = 0;
-
-  _ServiceStat({required this.type});
-}
-

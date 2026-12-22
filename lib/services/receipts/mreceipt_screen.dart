@@ -19,6 +19,8 @@ import '../../core/theme/theme.dart';
 import '../fr/widgets/blob_image_view.dart';
 import '../fr/widgets/p2p_sync_pill.dart';
 import '../ulwazi/viewers/image_viewer_screen.dart';
+import 'mreceipt_workbench_service.dart';
+import 'widgets/mreceipt_analytics_view.dart';
 
 /// Dedicated mReceipt Camera Vault for physical receipts, warranties, and spend lookup.
 class MReceiptScreen extends StatefulWidget {
@@ -77,8 +79,11 @@ class _MReceiptScreenState extends State<MReceiptScreen> {
   static const Uuid _uuid = Uuid();
 
   List<ReceiptModel> _receipts = [];
+  MReceiptSpendingBlueprint? _blueprint;
   bool _isLoading = true;
   bool _isCapturing = false;
+  bool _isRefreshingWorkbench = false;
+  int _activeTab = 0; // 0 = Vault, 1 = Spending Analytics
   String _selectedGroup = 'All';
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
@@ -123,6 +128,14 @@ class _MReceiptScreenState extends State<MReceiptScreen> {
       _isLoading = false;
     });
 
+    // Non-blocking background blueprint load & workbench export so UI settles immediately
+    MReceiptWorkbenchService.instance.loadBlueprint().then((bp) {
+      if (mounted && bp != null) {
+        setState(() => _blueprint = bp);
+      }
+    });
+    MReceiptWorkbenchService.instance.exportWorkbench(list);
+
     if (!_handledInitialReceipt && widget.initialReceiptId != null) {
       _handledInitialReceipt = true;
       final match = list.where((r) => r.id == widget.initialReceiptId).firstOrNull;
@@ -134,18 +147,48 @@ class _MReceiptScreenState extends State<MReceiptScreen> {
     }
   }
 
+  Future<void> _refreshSanitizedWorkbench() async {
+    if (_isRefreshingWorkbench) return;
+    setState(() => _isRefreshingWorkbench = true);
+    try {
+      final res = await MReceiptWorkbenchService.instance.refreshAndReconcile(
+        DeviceIdentity.instance.deviceId,
+      );
+      await _loadReceipts();
+      if (!mounted) return;
+      final parts = <String>[];
+      if (res.updatedCount > 0) parts.add('${res.updatedCount} receipt(s) sanitized');
+      if (res.deletedDuplicatesCount > 0) parts.add('${res.deletedDuplicatesCount} duplicate(s) removed');
+      if (res.blueprint != null) parts.add('blueprint loaded');
+      final msg = parts.isNotEmpty
+          ? '✓ Refreshed: ${parts.join(' · ')} (synced to peers)'
+          : '✓ Workbench exported to ~/Zwanane/mreceipt_analytics/ — edit CSV/JSON then tap Refresh.';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          backgroundColor: parts.isNotEmpty ? AppColors.emerald : AppColors.surfaceElevated,
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isRefreshingWorkbench = false);
+    }
+  }
+
   List<String> get _availableGroups {
     final set = <String>{...ReceiptModel.defaultGroups};
     for (final r in _receipts) {
       if (r.groupName.trim().isNotEmpty) set.add(r.groupName.trim());
     }
-    return ['All', ...set];
+    return ['All', 'Unsanitized', ...set];
   }
 
   List<ReceiptModel> get _filteredReceipts {
     final q = _searchQuery.trim().toLowerCase();
     return _receipts.where((r) {
-      if (_selectedGroup != 'All' &&
+      if (_selectedGroup == 'Unsanitized') {
+        if (r.totalAmount > 0 && r.merchant.trim().isNotEmpty) return false;
+      } else if (_selectedGroup != 'All' &&
           r.groupName.toLowerCase() != _selectedGroup.toLowerCase()) {
         return false;
       }
@@ -357,11 +400,14 @@ class _MReceiptScreenState extends State<MReceiptScreen> {
                     ),
                     const SizedBox(width: 10),
                     SizedBox(
-                      width: 66,
+                      width: 78,
                       child: DropdownButtonFormField<String>(
-                        initialValue: selectedCurrency,
+                        initialValue: const ['R', '\$', 'ZWG'].contains(
+                                MReceiptWorkbenchService.normalizeCurrency(selectedCurrency))
+                            ? MReceiptWorkbenchService.normalizeCurrency(selectedCurrency)
+                            : 'R',
                         decoration: const InputDecoration(labelText: 'Cur'),
-                        items: const ['R', '\$']
+                        items: const ['R', '\$', 'ZWG']
                             .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                             .toList(),
                         onChanged: (v) {
@@ -800,7 +846,23 @@ class _MReceiptScreenState extends State<MReceiptScreen> {
   Widget build(BuildContext context) {
     final visible = _filteredReceipts;
     final groups = _availableGroups;
-    final totalSpend = visible.fold<double>(0.0, (s, r) => s + r.totalAmount);
+    final zarRate = _blueprint?.zarPerUsd ?? MReceiptWorkbenchService.defaultZarPerUsd;
+    final zwgRate = _blueprint?.zwgPerUsd ?? MReceiptWorkbenchService.defaultZwgPerUsd;
+    final totalUsdNormalized = visible.fold<double>(
+      0.0,
+      (s, r) =>
+          s +
+          MReceiptWorkbenchService.convertAmount(
+            amount: r.totalAmount,
+            fromCurrency: r.currency,
+            targetCurrency: '\$',
+            zarPerUsd: zarRate,
+            zwgPerUsd: zwgRate,
+          ),
+    );
+    final unsanitizedCount = _receipts
+        .where((r) => r.totalAmount <= 0 || r.merchant.trim().isEmpty)
+        .length;
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -839,6 +901,19 @@ class _MReceiptScreenState extends State<MReceiptScreen> {
         ),
         actions: [
           Tooltip(
+            message: 'Refresh Sanitized Workbench CSV/JSON (Zero-Rebuild)',
+            child: IconButton(
+              icon: _isRefreshingWorkbench
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.amber),
+                    )
+                  : const Icon(Icons.sync_rounded, size: 20, color: AppColors.amber),
+              onPressed: _isRefreshingWorkbench ? null : _refreshSanitizedWorkbench,
+            ),
+          ),
+          Tooltip(
             message: Platform.isAndroid
                 ? 'Import from Gallery / PDF'
                 : 'Import Receipt Image / PDF',
@@ -851,197 +926,286 @@ class _MReceiptScreenState extends State<MReceiptScreen> {
           const SizedBox(width: 10),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _isCapturing ? null : _snapFromCamera,
-        backgroundColor: AppColors.amber,
-        foregroundColor: Colors.black,
-        icon: _isCapturing
-            ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
-              )
-            : Icon(
-                Platform.isAndroid
-                    ? Icons.photo_camera_rounded
-                    : Icons.add_a_photo_rounded,
+      floatingActionButton: _activeTab == 0
+          ? FloatingActionButton.extended(
+              onPressed: _isCapturing ? null : _snapFromCamera,
+              backgroundColor: AppColors.amber,
+              foregroundColor: Colors.black,
+              icon: _isCapturing
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                    )
+                  : Icon(
+                      Platform.isAndroid
+                          ? Icons.photo_camera_rounded
+                          : Icons.add_a_photo_rounded,
+                    ),
+              label: Text(
+                Platform.isAndroid ? 'Snap Receipt' : 'Add Receipt',
+                style: const TextStyle(fontWeight: FontWeight.w800),
               ),
-        label: Text(
-          Platform.isAndroid ? 'Snap Receipt' : 'Add Receipt',
-          style: const TextStyle(fontWeight: FontWeight.w800),
-        ),
-      ),
+            )
+          : null,
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
-          : RefreshIndicator(
-              onRefresh: _loadReceipts,
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 96),
-                children: [
-                  // Search + Group Spend KPI Banner
-                  Row(
+          : Column(
+              children: [
+                // Top Mode Switcher: Vault | Spending Analytics
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                  child: Row(
                     children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _searchController,
-                          onChanged: (v) => setState(() => _searchQuery = v),
-                          style: TextStyle(fontSize: 13, color: AppColors.textPrimary),
-                          decoration: InputDecoration(
-                            hintText: 'Search item, store, warranty, or price...',
-                            prefixIcon: Icon(
-                              Icons.search_rounded,
-                              size: 18,
-                              color: AppColors.textMuted,
+                      _buildModePill(0, 'Vault (${_receipts.length})', Icons.receipt_long_rounded),
+                      const SizedBox(width: 8),
+                      _buildModePill(1, 'Spending Analytics', Icons.auto_graph_rounded),
+                      const Spacer(),
+                      if (unsanitizedCount > 0)
+                        InkWell(
+                          onTap: () => setState(() {
+                            _activeTab = 0;
+                            _selectedGroup = 'Unsanitized';
+                          }),
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: AppColors.rose.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: AppColors.rose.withValues(alpha: 0.35)),
                             ),
-                            suffixIcon: _searchQuery.isNotEmpty
-                                ? IconButton(
-                                    icon: Icon(Icons.clear, size: 16, color: AppColors.textMuted),
-                                    onPressed: () {
-                                      _searchController.clear();
-                                      setState(() => _searchQuery = '');
-                                    },
-                                  )
-                                : null,
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
+                            child: Text(
+                              '$unsanitizedCount to clean',
+                              style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: AppColors.rose),
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 9,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppColors.amber.withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: AppColors.amber.withValues(alpha: 0.35),
-                          ),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              '${visible.length} receipts',
-                              style: const TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w600,
-                                color: AppColors.amber,
-                              ),
-                            ),
-                            Text(
-                              'Total ${totalSpend.toStringAsFixed(0)}',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w800,
-                                color: AppColors.textPrimary,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
                     ],
                   ),
-                  const SizedBox(height: 12),
-
-                  // Group Filter Chips
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: groups.map((group) {
-                        final count = group == 'All'
-                            ? _receipts.length
-                            : _receipts
-                                .where((r) => r.groupName.toLowerCase() == group.toLowerCase())
-                                .length;
-                        final selected = _selectedGroup == group;
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: InkWell(
-                            onTap: () => setState(() => _selectedGroup = group),
-                            borderRadius: BorderRadius.circular(12),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 11,
-                                vertical: 7,
+                ),
+                Expanded(
+                  child: _activeTab == 1
+                      ? MReceiptAnalyticsView(
+                          receipts: _receipts,
+                          blueprint: _blueprint,
+                          isRefreshing: _isRefreshingWorkbench,
+                          onRefreshWorkbench: _refreshSanitizedWorkbench,
+                          onOpenUnsanitized: () => setState(() {
+                            _activeTab = 0;
+                            _selectedGroup = 'Unsanitized';
+                          }),
+                        )
+                      : RefreshIndicator(
+                          onRefresh: _refreshSanitizedWorkbench,
+                          child: ListView(
+                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+                            children: [
+                              // Search + Normalized Spend KPI Banner
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _searchController,
+                                      onChanged: (v) => setState(() => _searchQuery = v),
+                                      style: TextStyle(fontSize: 13, color: AppColors.textPrimary),
+                                      decoration: InputDecoration(
+                                        hintText: 'Search item, store, warranty, or price...',
+                                        prefixIcon: Icon(
+                                          Icons.search_rounded,
+                                          size: 18,
+                                          color: AppColors.textMuted,
+                                        ),
+                                        suffixIcon: _searchQuery.isNotEmpty
+                                            ? IconButton(
+                                                icon: Icon(Icons.clear, size: 16, color: AppColors.textMuted),
+                                                onPressed: () {
+                                                  _searchController.clear();
+                                                  setState(() => _searchQuery = '');
+                                                },
+                                              )
+                                            : null,
+                                        isDense: true,
+                                        contentPadding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 10,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 9,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.amber.withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: AppColors.amber.withValues(alpha: 0.35),
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          '${visible.length} receipts',
+                                          style: const TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppColors.amber,
+                                          ),
+                                        ),
+                                        Text(
+                                          '~\$${totalUsdNormalized.toStringAsFixed(1)} USD',
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w800,
+                                            color: AppColors.textPrimary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
-                              decoration: BoxDecoration(
-                                color: selected
-                                    ? AppColors.amber.withValues(alpha: 0.16)
-                                    : AppColors.surface,
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: selected ? AppColors.amber : AppColors.border,
+                              const SizedBox(height: 12),
+
+                              // Group Filter Chips
+                              SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  children: groups.map((group) {
+                                    final count = group == 'All'
+                                        ? _receipts.length
+                                        : (group == 'Unsanitized'
+                                            ? unsanitizedCount
+                                            : _receipts
+                                                .where((r) =>
+                                                    r.groupName.toLowerCase() ==
+                                                    group.toLowerCase())
+                                                .length);
+                                    final selected = _selectedGroup == group;
+                                    final chipColor =
+                                        group == 'Unsanitized' ? AppColors.rose : AppColors.amber;
+                                    return Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: InkWell(
+                                        onTap: () => setState(() => _selectedGroup = group),
+                                        borderRadius: BorderRadius.circular(12),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 11,
+                                            vertical: 7,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: selected
+                                                ? chipColor.withValues(alpha: 0.16)
+                                                : AppColors.surface,
+                                            borderRadius: BorderRadius.circular(12),
+                                            border: Border.all(
+                                              color: selected ? chipColor : AppColors.border,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            count > 0 || group == 'All'
+                                                ? '$group ($count)'
+                                                : group,
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: selected
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w500,
+                                              color: selected
+                                                  ? chipColor
+                                                  : AppColors.textSecondary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }).toList(),
                                 ),
                               ),
-                              child: Text(
-                                count > 0 || group == 'All'
-                                    ? '$group ($count)'
-                                    : group,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight:
-                                      selected ? FontWeight.w700 : FontWeight.w500,
-                                  color: selected
-                                      ? AppColors.amber
-                                      : AppColors.textSecondary,
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
+                              const SizedBox(height: 14),
 
-                  if (visible.isEmpty)
-                    Container(
-                      padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 20),
-                      alignment: Alignment.center,
-                      child: Column(
-                        children: [
-                          Icon(
-                            Icons.receipt_long_outlined,
-                            size: 44,
-                            color: AppColors.textMuted,
+                              if (visible.isEmpty)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 20),
+                                  alignment: Alignment.center,
+                                  child: Column(
+                                    children: [
+                                      Icon(
+                                        Icons.receipt_long_outlined,
+                                        size: 44,
+                                        color: AppColors.textMuted,
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        _searchQuery.isNotEmpty
+                                            ? 'No receipts matched "$_searchQuery".'
+                                            : 'No receipts stored in $_selectedGroup yet.',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppColors.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        Platform.isAndroid
+                                            ? 'Tap "Snap Receipt" to shoot physical receipts directly — every photo autosaves and syncs to your laptop.'
+                                            : 'Click "Add Receipt" to import a receipt photo or PDF — it syncs automatically across your phone and laptop.',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: AppColors.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else
+                                ...visible.map((r) => _buildReceiptCard(r)),
+                            ],
                           ),
-                          const SizedBox(height: 12),
-                          Text(
-                            _searchQuery.isNotEmpty
-                                ? 'No receipts matched "$_searchQuery".'
-                                : 'No receipts stored in $_selectedGroup yet.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                              color: AppColors.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            Platform.isAndroid
-                                ? 'Tap "Snap Receipt" to shoot physical receipts directly — every photo autosaves and syncs to your laptop.'
-                                : 'Click "Add Receipt" to import a receipt photo or PDF — it syncs automatically across your phone and laptop.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: AppColors.textMuted,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  else
-                    ...visible.map((r) => _buildReceiptCard(r)),
-                ],
+                        ),
+                ),
+              ],
+            ),
+    );
+  }
+
+  Widget _buildModePill(int tab, String label, IconData icon) {
+    final active = _activeTab == tab;
+    return InkWell(
+      onTap: () => setState(() => _activeTab = tab),
+      borderRadius: BorderRadius.circular(11),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? AppColors.amber.withValues(alpha: 0.18) : AppColors.surface,
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(color: active ? AppColors.amber : AppColors.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: active ? AppColors.amber : AppColors.textSecondary),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+                color: active ? AppColors.amber : AppColors.textPrimary,
               ),
             ),
+          ],
+        ),
+      ),
     );
   }
 

@@ -286,8 +286,9 @@ class _OkumScreenState extends State<OkumScreen> {
   }
 
   Future<void> _loadItems() async {
-    final list = await DatabaseHelper.instance.getAllTasks();
-    if (mounted) {
+    try {
+      final list = await DatabaseHelper.instance.getAllTasks();
+      if (!mounted) return;
       // Sort strictly by date modified (updatedAt descending)
       list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       setState(() {
@@ -295,6 +296,11 @@ class _OkumScreenState extends State<OkumScreen> {
         _isLoading = false;
       });
       _loadPulseData(preloadedTasks: list);
+    } catch (e) {
+      debugPrint('OkumScreen._loadItems warning: $e');
+      if (mounted && _isLoading) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 

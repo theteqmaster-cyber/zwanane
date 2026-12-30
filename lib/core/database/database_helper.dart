@@ -947,7 +947,15 @@ class DatabaseHelper {
       where: includeDeleted ? null : 'is_deleted = 0',
       orderBy: 'updated_at DESC',
     );
-    return maps.map((m) => TaskModel.fromMap(m)).toList();
+    final tasks = <TaskModel>[];
+    for (final m in maps) {
+      try {
+        tasks.add(TaskModel.fromMap(m));
+      } catch (e) {
+        debugPrint('Skipping malformed task row (${m['id']}): $e');
+      }
+    }
+    return tasks;
   }
 
   Future<TaskModel?> getTaskById(String id) async {
@@ -1622,19 +1630,23 @@ class DatabaseHelper {
       }) async {
         final rows = await txn.query(table);
         for (final row in rows) {
-          final id = row['id'] as String;
-          if (existingKeys.contains('$entityType:$id')) continue;
-          final deleted = isDeletedFn != null && isDeletedFn(row);
-          await recordSyncEvent(
-            entityType: entityType,
-            entityId: id,
-            operation: deleted ? 'delete' : defaultOp,
-            payload: toPayload(row),
-            originDeviceId: deviceId,
-            txn: txn,
-          );
-          existingKeys.add('$entityType:$id');
-          backfilled++;
+          final id = row['id']?.toString() ?? '';
+          if (id.isEmpty || existingKeys.contains('$entityType:$id')) continue;
+          try {
+            final deleted = isDeletedFn != null && isDeletedFn(row);
+            await recordSyncEvent(
+              entityType: entityType,
+              entityId: id,
+              operation: deleted ? 'delete' : defaultOp,
+              payload: toPayload(row),
+              originDeviceId: deviceId,
+              txn: txn,
+            );
+            existingKeys.add('$entityType:$id');
+            backfilled++;
+          } catch (e) {
+            debugPrint('Backfill skipped malformed $table row ($id): $e');
+          }
         }
       }
 

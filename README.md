@@ -25,3 +25,7 @@ Zwanane exists to unify those fragmented workflows into a single local-first eco
 ---
 
 *Zwanane — Your Sovereign Study & Life Operating System.*
+
+---
+
+*Built by **Mphathisi Ndlovu** (`Teqmaster` / `Mphatic`) under **M.P.A.S** · [mphathisi.com](https://mphathisi.com) · [iDevMight29K](https://idevmight29k.vercel.app) · [@theteqmaster-cyber](https://github.com/theteqmaster-cyber)*

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../utils/safe_parsers.dart';
 
 class NoteModel {
   final String id;
@@ -53,16 +54,16 @@ class NoteModel {
     }
 
     return NoteModel(
-      id: map['id'] as String,
-      title: map['title'] as String? ?? '',
-      content: map['content'] as String? ?? '',
-      courseCode: map['course_code'] as String? ?? '',
-      topic: map['topic'] as String? ?? '',
-      lecturer: map['lecturer'] as String? ?? '',
+      id: SafeParsers.parseString(map['id']),
+      title: SafeParsers.parseString(map['title']),
+      content: SafeParsers.parseString(map['content']),
+      courseCode: SafeParsers.parseString(map['course_code']),
+      topic: SafeParsers.parseString(map['topic']),
+      lecturer: SafeParsers.parseString(map['lecturer']),
       tags: parsedTags,
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 

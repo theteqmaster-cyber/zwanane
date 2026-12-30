@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../utils/safe_parsers.dart';
 
 enum ChecklistItemStatus {
   pending,
@@ -389,24 +390,19 @@ class TaskModel {
 
   factory TaskModel.fromMap(Map<String, dynamic> map) {
     return TaskModel(
-      id: map['id'] as String,
-      title: map['title'] as String? ?? '',
-      description: map['description'] as String? ?? '',
-      isCompleted: (map['is_completed'] as int? ?? 0) == 1,
-      isQuickNote: (map['is_quick_note'] as int? ?? 0) == 1,
-      priority: map['priority'] as String? ?? 'medium',
-      dueDate: map['due_date'] != null
-          ? DateTime.fromMillisecondsSinceEpoch(map['due_date'] as int)
-          : null,
-      docContent: map['doc_content'] as String? ?? '',
-      satisfactionPercent: (map['satisfaction_percent'] as int?) ?? 80,
-      createdAt: DateTime.fromMillisecondsSinceEpoch(
-        map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch,
-      ),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(
-        map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch,
-      ),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      title: SafeParsers.parseString(map['title']),
+      description: SafeParsers.parseString(map['description']),
+      isCompleted: SafeParsers.parseBool(map['is_completed']),
+      isQuickNote: SafeParsers.parseBool(map['is_quick_note']),
+      priority: SafeParsers.parseString(map['priority'], fallback: 'medium'),
+      dueDate: SafeParsers.parseNullableDateTime(map['due_date']),
+      docContent: SafeParsers.parseString(map['doc_content']),
+      satisfactionPercent:
+          SafeParsers.parseInt(map['satisfaction_percent'], fallback: 80),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 

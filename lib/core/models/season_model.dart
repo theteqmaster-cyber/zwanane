@@ -1,3 +1,5 @@
+import '../utils/safe_parsers.dart';
+
 class IncomeSeason {
   final String id;
   final String title;
@@ -43,17 +45,17 @@ class IncomeSeason {
 
   factory IncomeSeason.fromMap(Map<String, dynamic> map) {
     return IncomeSeason(
-      id: map['id'] as String,
-      title: map['title'] as String? ?? 'Untitled Season',
-      startingBalance: (map['starting_balance'] as num?)?.toDouble() ?? 0.0,
-      currentBalance: (map['current_balance'] as num?)?.toDouble() ?? 0.0,
-      startDate: DateTime.fromMillisecondsSinceEpoch(map['start_date'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      endDate: map['end_date'] != null ? DateTime.fromMillisecondsSinceEpoch(map['end_date'] as int) : null,
-      isActive: (map['is_active'] as int? ?? 1) == 1,
-      notes: map['notes'] as String? ?? '',
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      title: SafeParsers.parseString(map['title'], fallback: 'Untitled Season'),
+      startingBalance: SafeParsers.parseDouble(map['starting_balance']),
+      currentBalance: SafeParsers.parseDouble(map['current_balance']),
+      startDate: SafeParsers.parseDateTime(map['start_date']),
+      endDate: SafeParsers.parseNullableDateTime(map['end_date']),
+      isActive: SafeParsers.parseBool(map['is_active'], fallback: true),
+      notes: SafeParsers.parseString(map['notes']),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 }
@@ -97,15 +99,15 @@ class SeasonExpense {
 
   factory SeasonExpense.fromMap(Map<String, dynamic> map) {
     return SeasonExpense(
-      id: map['id'] as String,
-      seasonId: map['season_id'] as String? ?? '',
-      category: map['category'] as String? ?? 'General',
-      amount: (map['amount'] as num?)?.toDouble() ?? 0.0,
-      description: map['description'] as String? ?? '',
-      date: DateTime.fromMillisecondsSinceEpoch(map['date'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      seasonId: SafeParsers.parseString(map['season_id']),
+      category: SafeParsers.parseString(map['category'], fallback: 'General'),
+      amount: SafeParsers.parseDouble(map['amount']),
+      description: SafeParsers.parseString(map['description']),
+      date: SafeParsers.parseDateTime(map['date']),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 }
@@ -146,14 +148,14 @@ class SeasonTopUp {
 
   factory SeasonTopUp.fromMap(Map<String, dynamic> map) {
     return SeasonTopUp(
-      id: map['id'] as String,
-      seasonId: map['season_id'] as String? ?? '',
-      amount: (map['amount'] as num?)?.toDouble() ?? 0.0,
-      source: map['source'] as String? ?? '',
-      date: DateTime.fromMillisecondsSinceEpoch(map['date'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      seasonId: SafeParsers.parseString(map['season_id']),
+      amount: SafeParsers.parseDouble(map['amount']),
+      source: SafeParsers.parseString(map['source']),
+      date: SafeParsers.parseDateTime(map['date']),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 }

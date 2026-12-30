@@ -1,3 +1,5 @@
+import '../utils/safe_parsers.dart';
+
 /// Persistent physical receipt snapshot & spend record backed by CAS blob storage.
 class ReceiptModel {
   final String id;
@@ -61,31 +63,22 @@ class ReceiptModel {
   }
 
   factory ReceiptModel.fromMap(Map<String, dynamic> map) {
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final rawGroup = SafeParsers.parseString(map['group_name']).trim();
+    final rawCurrency = SafeParsers.parseString(map['currency']).trim();
     return ReceiptModel(
-      id: map['id'] as String,
-      title: map['title'] as String? ?? 'Receipt',
-      merchant: map['merchant'] as String? ?? '',
-      groupName: (map['group_name'] as String?)?.trim().isNotEmpty == true
-          ? (map['group_name'] as String).trim()
-          : 'General',
-      totalAmount: (map['total_amount'] as num?)?.toDouble() ?? 0.0,
-      currency: (map['currency'] as String?)?.trim().isNotEmpty == true
-          ? (map['currency'] as String).trim()
-          : 'R',
-      blobHash: map['blob_hash'] as String? ?? '',
-      mimeType: map['mime_type'] as String? ?? 'image/jpeg',
-      notes: map['notes'] as String? ?? '',
-      purchasedAt: DateTime.fromMillisecondsSinceEpoch(
-        map['purchased_at'] as int? ?? nowMs,
-      ),
-      createdAt: DateTime.fromMillisecondsSinceEpoch(
-        map['created_at'] as int? ?? nowMs,
-      ),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(
-        map['updated_at'] as int? ?? nowMs,
-      ),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      title: SafeParsers.parseString(map['title'], fallback: 'Receipt'),
+      merchant: SafeParsers.parseString(map['merchant']),
+      groupName: rawGroup.isNotEmpty ? rawGroup : 'General',
+      totalAmount: SafeParsers.parseDouble(map['total_amount']),
+      currency: rawCurrency.isNotEmpty ? rawCurrency : 'R',
+      blobHash: SafeParsers.parseString(map['blob_hash']),
+      mimeType: SafeParsers.parseString(map['mime_type'], fallback: 'image/jpeg'),
+      notes: SafeParsers.parseString(map['notes']),
+      purchasedAt: SafeParsers.parseDateTime(map['purchased_at']),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 

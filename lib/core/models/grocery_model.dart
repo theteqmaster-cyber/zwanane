@@ -1,3 +1,5 @@
+import '../utils/safe_parsers.dart';
+
 class GroceryItem {
   final String id;
   final String name;
@@ -54,20 +56,20 @@ class GroceryItem {
 
   factory GroceryItem.fromMap(Map<String, dynamic> map) {
     return GroceryItem(
-      id: map['id'] as String,
-      name: map['name'] as String? ?? 'Untitled Grocery Item',
-      category: map['category'] as String? ?? 'Other Groceries',
-      quantity: (map['quantity'] as num?)?.toDouble() ?? 1.0,
-      unit: map['unit'] as String? ?? 'items',
-      estimatedPrice: (map['estimated_price'] as num?)?.toDouble() ?? 0.0,
-      actualPrice: (map['actual_price'] as num?)?.toDouble() ?? 0.0,
-      isBought: (map['is_bought'] as int? ?? 0) == 1,
-      storeTag: map['store_tag'] as String? ?? '',
-      photoHash: map['photo_hash'] as String? ?? '',
-      notes: map['notes'] as String? ?? '',
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      name: SafeParsers.parseString(map['name'], fallback: 'Untitled Grocery Item'),
+      category: SafeParsers.parseString(map['category'], fallback: 'Other Groceries'),
+      quantity: SafeParsers.parseDouble(map['quantity'], fallback: 1.0),
+      unit: SafeParsers.parseString(map['unit'], fallback: 'items'),
+      estimatedPrice: SafeParsers.parseDouble(map['estimated_price']),
+      actualPrice: SafeParsers.parseDouble(map['actual_price']),
+      isBought: SafeParsers.parseBool(map['is_bought']),
+      storeTag: SafeParsers.parseString(map['store_tag']),
+      photoHash: SafeParsers.parseString(map['photo_hash']),
+      notes: SafeParsers.parseString(map['notes']),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 

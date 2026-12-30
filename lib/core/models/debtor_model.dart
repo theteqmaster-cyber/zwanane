@@ -1,3 +1,5 @@
+import '../utils/safe_parsers.dart';
+
 class Debtor {
   final String id;
   final String name;
@@ -46,20 +48,18 @@ class Debtor {
 
   factory Debtor.fromMap(Map<String, dynamic> map) {
     return Debtor(
-      id: map['id'] as String,
-      name: map['name'] as String? ?? 'Unnamed Debtor',
-      phone: map['phone'] as String? ?? '',
-      totalLent: (map['total_lent'] as num?)?.toDouble() ?? 0.0,
-      dateLent: DateTime.fromMillisecondsSinceEpoch(map['date_lent'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      expectedDueDate: map['expected_due_date'] != null
-          ? DateTime.fromMillisecondsSinceEpoch(map['expected_due_date'] as int)
-          : null,
-      notes: map['notes'] as String? ?? '',
-      agreementHash: map['agreement_hash'] as String? ?? '',
-      status: map['status'] as String? ?? 'active',
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      name: SafeParsers.parseString(map['name'], fallback: 'Unnamed Debtor'),
+      phone: SafeParsers.parseString(map['phone']),
+      totalLent: SafeParsers.parseDouble(map['total_lent']),
+      dateLent: SafeParsers.parseDateTime(map['date_lent']),
+      expectedDueDate: SafeParsers.parseNullableDateTime(map['expected_due_date']),
+      notes: SafeParsers.parseString(map['notes']),
+      agreementHash: SafeParsers.parseString(map['agreement_hash']),
+      status: SafeParsers.parseString(map['status'], fallback: 'active'),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 
@@ -134,16 +134,16 @@ class DebtorPayment {
 
   factory DebtorPayment.fromMap(Map<String, dynamic> map) {
     return DebtorPayment(
-      id: map['id'] as String,
-      debtorId: map['debtor_id'] as String,
-      amount: (map['amount'] as num?)?.toDouble() ?? 0.0,
-      paymentDate: DateTime.fromMillisecondsSinceEpoch(map['payment_date'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      paymentMethod: map['payment_method'] as String? ?? 'Cash',
-      notes: map['notes'] as String? ?? '',
-      receiptHash: map['receipt_hash'] as String? ?? '',
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      debtorId: SafeParsers.parseString(map['debtor_id']),
+      amount: SafeParsers.parseDouble(map['amount']),
+      paymentDate: SafeParsers.parseDateTime(map['payment_date']),
+      paymentMethod: SafeParsers.parseString(map['payment_method'], fallback: 'Cash'),
+      notes: SafeParsers.parseString(map['notes']),
+      receiptHash: SafeParsers.parseString(map['receipt_hash']),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 }

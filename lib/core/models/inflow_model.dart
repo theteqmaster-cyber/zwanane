@@ -1,3 +1,5 @@
+import '../utils/safe_parsers.dart';
+
 class InflowItem {
   final String id;
   final String title;
@@ -46,18 +48,18 @@ class InflowItem {
 
   factory InflowItem.fromMap(Map<String, dynamic> map) {
     return InflowItem(
-      id: map['id'] as String,
-      title: map['title'] as String? ?? 'Untitled Inflow',
-      amount: (map['amount'] as num?)?.toDouble() ?? 0.0,
-      category: map['category'] as String? ?? 'Other Inflow',
-      source: map['source'] as String? ?? '',
-      paymentMethod: map['payment_method'] as String? ?? 'Bank Transfer',
-      notes: map['notes'] as String? ?? '',
-      receiptHash: map['receipt_hash'] as String? ?? '',
-      date: DateTime.fromMillisecondsSinceEpoch(map['date'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      createdAt: DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int? ?? DateTime.now().millisecondsSinceEpoch),
-      isDeleted: (map['is_deleted'] as int? ?? 0) == 1,
+      id: SafeParsers.parseString(map['id']),
+      title: SafeParsers.parseString(map['title'], fallback: 'Untitled Inflow'),
+      amount: SafeParsers.parseDouble(map['amount']),
+      category: SafeParsers.parseString(map['category'], fallback: 'Other Inflow'),
+      source: SafeParsers.parseString(map['source']),
+      paymentMethod: SafeParsers.parseString(map['payment_method'], fallback: 'Bank Transfer'),
+      notes: SafeParsers.parseString(map['notes']),
+      receiptHash: SafeParsers.parseString(map['receipt_hash']),
+      date: SafeParsers.parseDateTime(map['date']),
+      createdAt: SafeParsers.parseDateTime(map['created_at']),
+      updatedAt: SafeParsers.parseDateTime(map['updated_at']),
+      isDeleted: SafeParsers.parseBool(map['is_deleted']),
     );
   }
 
